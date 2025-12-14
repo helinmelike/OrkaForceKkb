@@ -1,6 +1,6 @@
-# app.py - LOG FIX VERSION
+# app.py - MULTI-URL VERSION
 
-import sys  # <--- EKLENDI: Konsol çıktısı için gerekli
+import sys
 from flask import Flask, render_template, request, jsonify, send_file
 from flask_cors import CORS
 import os
@@ -36,12 +36,10 @@ def update_progress(percent, message):
     processing_state["progress"] = percent
     processing_state["message"] = message
     
-    # --- KRİTİK DÜZELTME BURADA ---
-    # flush=True parametresi çıktıyı anında ekrana basar
     print(f"[{percent}%] {message}", flush=True) 
-    sys.stdout.flush() # Tamponu temizleyip ekrana basmayı zorlar
+    sys.stdout.flush()
 
-def process_in_background(pdf_path, excel_path, form_path, web_url):
+def process_in_background(pdf_path, excel_path, form_path, web_urls):
     global processing_state
     
     try:
@@ -67,11 +65,11 @@ def process_in_background(pdf_path, excel_path, form_path, web_url):
         # Initialize API
         api = GreendeksAPI()
         
-        # Process documents
+        # Process documents - web_urls listesi olarak gönder
         api.process_documents(
             pdf_bytes, os.path.basename(pdf_path),
             excel_bytes, os.path.basename(excel_path),
-            web_url,
+            web_urls,  # ✅ Liste olarak
             progress_callback=update_progress
         )
         
@@ -131,9 +129,13 @@ def upload():
         pdf_file = request.files.get('pdf')
         excel_file = request.files.get('excel')
         form_file = request.files.get('form')
-        web_url = request.form.get('url', '').strip()
         
-        if not pdf_file or not excel_file or not form_file or not web_url:
+        # ✅ URL'leri liste olarak al
+        web_urls = request.form.getlist('urls')
+        # Boş olanları temizle
+        web_urls = [url.strip() for url in web_urls if url.strip()]
+        
+        if not pdf_file or not excel_file or not form_file or not web_urls:
             raise Exception("Tüm alanlar gerekli!")
         
         pdf_path = os.path.join(UPLOAD_FOLDER, secure_filename(pdf_file.filename))
@@ -144,9 +146,10 @@ def upload():
         excel_file.save(excel_path)
         form_file.save(form_path)
         
+        # ✅ Liste olarak gönder
         thread = threading.Thread(
             target=process_in_background,
-            args=(pdf_path, excel_path, form_path, web_url),
+            args=(pdf_path, excel_path, form_path, web_urls),
             daemon=True
         )
         thread.start()
@@ -193,9 +196,5 @@ def download():
         return jsonify({"error": str(e)}), 500
 
 if __name__ == '__main__':
-    # Threaded modda ve debug açık çalıştırıyoruz
     print("🚀 Sunucu başlatılıyor...", flush=True)
-    
-    # KRİTİK DEĞİŞİKLİK: use_reloader=False
-    # Bu, dosya okurken sunucunun kendini resetlemesini engeller.
     app.run(debug=True, port=5000, host='0.0.0.0', threaded=True, use_reloader=False)

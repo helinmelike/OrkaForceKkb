@@ -90,6 +90,46 @@
             margin-top: 10px;
         }
 
+        .add-url-btn {
+            width: 100%;
+            padding: 12px;
+            background: #48bb78;
+            color: white;
+            border: none;
+            border-radius: 10px;
+            font-size: 1em;
+            font-weight: bold;
+            cursor: pointer;
+            margin-top: 10px;
+            transition: all 0.2s;
+        }
+
+        .add-url-btn:hover {
+            background: #38a169;
+            transform: translateY(-2px);
+        }
+
+        .remove-url-btn {
+            padding: 10px 20px;
+            background: #fc8181;
+            color: white;
+            border: none;
+            border-radius: 10px;
+            cursor: pointer;
+            font-weight: bold;
+            transition: all 0.2s;
+        }
+
+        .remove-url-btn:hover {
+            background: #f56565;
+        }
+
+        .url-group {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 10px;
+        }
+
         .submit-btn {
             width: 100%;
             padding: 18px;
@@ -270,12 +310,25 @@
                 </div>
             </div>
 
-            <!-- URL Input -->
+            <!-- URL Input Section - MULTI URL VERSION -->
             <div class="upload-section">
-                <label for="url" style="display: block; margin-bottom: 10px; font-weight: 600; color: #667eea;">
-                    🌐 Firma Web Sitesi URL
+                <label style="display: block; margin-bottom: 10px; font-weight: 600; color: #667eea;">
+                    🌐 Firma Web Sitesi URL'leri
                 </label>
-                <input type="url" id="url" class="url-input" placeholder="https://www.firma.com" required>
+                
+                <div id="urlContainer">
+                    <!-- İlk URL input (varsayılan) -->
+                    <div class="url-group">
+                        <input type="url" name="urls" class="url-input" placeholder="https://www.firma.com" required style="flex: 1; margin-top: 0;">
+                        <button type="button" class="remove-url-btn" onclick="removeUrlField(this)" style="display: none;">
+                            ❌ Sil
+                        </button>
+                    </div>
+                </div>
+                
+                <button type="button" class="add-url-btn" onclick="addUrlField()">
+                    ➕ Başka URL Ekle
+                </button>
             </div>
 
             <!-- Submit Button -->
@@ -325,6 +378,44 @@
         let resultsData = null;
         let pollInterval = null;
 
+        // URL field ekleme/silme fonksiyonları
+        function addUrlField() {
+            const container = document.getElementById('urlContainer');
+            const urlGroup = document.createElement('div');
+            urlGroup.className = 'url-group';
+            
+            urlGroup.innerHTML = `
+                <input type="url" name="urls" class="url-input" placeholder="https://www.firma.com" style="flex: 1; margin-top: 0;">
+                <button type="button" class="remove-url-btn" onclick="removeUrlField(this)">
+                    ❌ Sil
+                </button>
+            `;
+            
+            container.appendChild(urlGroup);
+            
+            // İlk URL'nin de sil butonunu göster
+            updateRemoveButtons();
+        }
+
+        function removeUrlField(button) {
+            const urlGroup = button.parentElement;
+            urlGroup.remove();
+            updateRemoveButtons();
+        }
+
+        function updateRemoveButtons() {
+            const urlGroups = document.querySelectorAll('.url-group');
+            urlGroups.forEach((group, index) => {
+                const removeBtn = group.querySelector('.remove-url-btn');
+                // En az 1 URL olmalı, bu yüzden sadece 1 kaldıysa sil butonunu gizle
+                if (urlGroups.length > 1) {
+                    removeBtn.style.display = 'block';
+                } else {
+                    removeBtn.style.display = 'none';
+                }
+            });
+        }
+
         function handleFileSelect(fileType) {
             const fileInput = document.getElementById(fileType);
             const fileName = document.getElementById(fileType + 'Name');
@@ -340,16 +431,28 @@
             const pdf = document.getElementById('pdf').files[0];
             const excel = document.getElementById('excel').files[0];
             const form = document.getElementById('form').files[0];
-            const url = document.getElementById('url').value.trim();
+            
+            // Tüm URL inputlarını topla
+            const urlInputs = document.querySelectorAll('input[name="urls"]');
+            const urls = Array.from(urlInputs)
+                .map(input => input.value.trim())
+                .filter(url => url.length > 0); // Boş olanları filtrele
             
             // Validasyon
-            if (!pdf || !excel || !form || !url) {
-                showError('Lütfen tüm dosyaları yükleyin ve URL girin!');
+            if (!pdf || !excel || !form) {
+                showError('Lütfen tüm dosyaları yükleyin!');
                 return;
             }
             
-            if (!url.startsWith('http://') && !url.startsWith('https://')) {
-                showError('URL "http://" veya "https://" ile başlamalı!');
+            if (urls.length === 0) {
+                showError('En az bir URL girmelisiniz!');
+                return;
+            }
+            
+            // URL formatı kontrolü
+            const invalidUrls = urls.filter(url => !url.startsWith('http://') && !url.startsWith('https://'));
+            if (invalidUrls.length > 0) {
+                showError('Tüm URL\'ler "http://" veya "https://" ile başlamalı!');
                 return;
             }
             
@@ -364,7 +467,11 @@
             formData.append('pdf', pdf);
             formData.append('excel', excel);
             formData.append('form', form);
-            formData.append('url', url);
+            
+            // Her URL'yi ayrı ayrı ekle
+            urls.forEach(url => {
+                formData.append('urls', url);
+            });
             
             try {
                 // Upload başlat
