@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+
+# Environment Variables
+.env
+
+# IDE settings
+.vscode/
+.idea/
+
+# Project Data & Artifacts
+uploads/
+results/
+.devcontainer/devcontainer.json
+.devcontainer/Dockerfile
+.devcontainer/noop.txt
+.gitignore
+.virtual_documents/works/okkb/notebooks/01_document_processing.ipynb
+.virtual_documents/works/okkb/notebooks/02_embedding_vectordb.ipynb
+.virtual_documents/works/okkb/notebooks/03_rag_pipeline.ipynb
+.virtual_documents/works/okkb/notebooks/04_agentic_ai.ipynb
+works/okkb/data/excel/Akbank_ÇYS Veri Seti-2023.xlsx
+works/okkb/data/pdf/akbank-2023-entegre-faaliyet-raporu.pdf
+works/okkb/notebooks/04_agentic_ai.ipynb
+works/okkb/notebooks/.ipynb_checkpoints/01_document_processing-checkpoint.ipynb
+works/okkb/notebooks/.ipynb_checkpoints/02_embedding_vectordb-checkpoint.ipynb
+works/okkb/notebooks/.ipynb_checkpoints/03_rag_pipeline-checkpoint.ipynb
+works/okkb/notebooks/.ipynb_checkpoints/04_agentic_ai-checkpoint.ipynb
+works/okkb/notebooks/data/qdrant_db/.lock
+works/okkb/notebooks/data/qdrant_db/meta.json
+works/okkb/notebooks/data/qdrant_db/collection/greendeks_docs/storage.sqlite
+works/okkb/outputs/excel_chunks.pkl
+works/okkb/outputs/pdf_structured.pkl
+works/okkb/src/agents/enhanced_rag_pipeline.py
+works/okkb/src/tools/web_scraper.py
+works/okkb/src/utils/text_chunker.py
+works/excel-tester/src/App.css
+works/excel-tester/src/App.js
+works/excel-tester/src/App.test.js
+works/excel-tester/src/index.css
+works/excel-tester/src/index.js
+works/excel-tester/src/logo.svg
+works/excel-tester/src/reportWebVitals.js
+works/excel-tester/src/setupTests.js
+works/excel-tester/package-lock.json
+works/excel-tester/package.json
+works/excel-tester/README.md
+works/excel-tester/public/favicon.ico
+works/excel-tester/public/index.html
+works/excel-tester/public/logo192.png
+works/excel-tester/public/logo512.png
+works/excel-tester/public/manifest.json
+works/excel-tester/public/robots.txt
+works/.ipynb_checkpoints/Untitled-checkpoint.ipynb
+works/.virtual_documents/okkb/notebooks/03_rag_pipeline.ipynb

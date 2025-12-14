@@ -334,75 +334,37 @@ def extract_pdf_chunks(pdf_bytes: bytes, filename: str) -> List[DocumentChunk]:
 # EXCEL EXTRACTION - HELPER FUNCTIONS
 # ============================================================================
 
-def _detect_header_row(df_raw: pd.DataFrame, max_rows: int = 20) -> Optional[int]:
-    """Header detection with heuristics"""
-    log(f"      🔍 Header detection... İlk {min(max_rows, len(df_raw))} satır taranıyor")
+def _detect_header_row(df_raw: pd.DataFrame) -> int:
+    """
+    Header satırını tespit et (ilk 10 satırda ara)
+    En fazla text içeren satırı header kabul et
+    """
+    for i in range(min(10, len(df_raw))):
+        row = df_raw.iloc[i]
+        
+        # Boş olmayan hücreleri say
+        non_empty = [cell for cell in row if pd.notna(cell) and str(cell).strip() != '']
+        
+        # En az 3 dolu hücre varsa ve en az biri text ise header olabilir
+        if len(non_empty) >= 3:
+            has_text = any(isinstance(cell, str) and len(str(cell)) > 2 for cell in non_empty)
+            if has_text:
+                return i
     
-    best_score = 0
-    best_row_idx = None
-    
-    header_keywords = ['yıl', 'year', 'tarih', 'date', 'ad', 'name', 'kod', 'code', 
-                      'kategori', 'category', 'tip', 'type', 'durum', 'status',
-                      'metrik', 'metric', 'değer', 'value', 'kapsam', 'scope']
-    
-    for row_idx in range(min(max_rows, len(df_raw))):
-        row = df_raw.iloc[row_idx]
-        
-        if row.isna().all():
-            continue
-        
-        non_null_cells = row.notna().sum()
-        if non_null_cells == 0:
-            continue
-        
-        string_cells = 0
-        for val in row:
-            if pd.notna(val):
-                if isinstance(val, str):
-                    string_cells += 1
-                elif not isinstance(val, (int, float, bool)):
-                    string_cells += 1
-        
-        string_density = string_cells / non_null_cells if non_null_cells > 0 else 0
-        
-        keyword_bonus = 0
-        for val in row:
-            if pd.notna(val) and isinstance(val, str):
-                val_lower = str(val).lower()
-                if any(keyword in val_lower for keyword in header_keywords):
-                    keyword_bonus = 0.1
-                    break
-        
-        score = string_density + keyword_bonus
-        
-        if score > best_score:
-            best_score = score
-            best_row_idx = row_idx
-    
-    if best_score > 0.3:
-        log(f"      ✅ Header detected: Row {best_row_idx} (score: {best_score:.2f})")
-        return best_row_idx
-    
-    log(f"      ⚠ Header bulunamadı, row 0 kullanılacak")
-    return None
+    return 0  # Bulunamazsa ilk satır
 
 def _clean_column_names(columns) -> List[str]:
-    """Clean column names"""
+    """Sütun isimlerini temizle"""
     cleaned = []
-    year_pattern = r'\b(201[9]|202[0-9]|2030)\b'
-    
     for col in columns:
-        col_str = str(col).strip()
-        
-        if 'unnamed' in col_str.lower() or col_str.lower() == 'nan':
-            cleaned.append("")
+        if pd.isna(col) or col is None:
+            cleaned.append('unnamed')
         else:
-            year_match = re.search(year_pattern, col_str)
-            if year_match:
-                cleaned.append(year_match.group(0))
-            else:
-                cleaned.append(col_str)
-    
+            # Boşlukları temizle, küçük harfe çevir
+            clean = str(col).strip().replace('\n', ' ').replace('\r', '')
+            clean = ' '.join(clean.split())  # Çoklu boşlukları tek yap
+            clean = clean.lower()
+            cleaned.append(clean if clean else 'unnamed')
     return cleaned
 
 def _is_unnamed_column(col_name: str) -> bool:
@@ -446,228 +408,96 @@ def _extract_metric_name(row: pd.Series, columns: List[str]) -> Optional[str]:
     
     return None
 
-def _process_dataframe_rows(df: pd.DataFrame, sheet_name: str, filename: str, 
-                            header_row_idx: int, df_raw: pd.DataFrame = None) -> List[DocumentChunk]:
-    """Process DataFrame rows with year detection"""
+# ============================================================================
+# EXCEL EXTRACTION - MAIN PROCESSING
+# ============================================================================
+
+def _process_dataframe_rows(df: pd.DataFrame, sheet_name: str, filename: str) -> List[DocumentChunk]:
+    """
+    ✅ SADELEŞTİRİLMİŞ: Her satır = 1 chunk
+    Format: "col1: val1, col2: val2, col3: val3"
+    """
     chunks = []
     
-    year_pattern = r'\b(201[9]|202[0-9]|2030)\b'
-    year_columns = {}
-    
-    if df_raw is not None and header_row_idx < len(df_raw):
-        header_row = df_raw.iloc[header_row_idx]
-        
-        for col_idx, val in enumerate(header_row):
-            if pd.notna(val):
-                val_str = str(val).strip()
-                year_match = re.search(year_pattern, val_str)
-                if year_match:
-                    year = year_match.group(0)
-                    year_columns[col_idx] = year
-    
-    if not year_columns and df_raw is not None:
-        for check_row_idx in range(min(3, len(df_raw))):
-            if check_row_idx == header_row_idx:
-                continue
-            
-            check_row = df_raw.iloc[check_row_idx]
-            for col_idx, val in enumerate(check_row):
-                if pd.notna(val) and col_idx not in year_columns:
-                    val_str = str(val).strip()
-                    year_match = re.search(year_pattern, val_str)
-                    if year_match:
-                        year = year_match.group(0)
-                        year_columns[col_idx] = year
-    
-    if not year_columns:
-        numeric_col_indices = []
-        for col_idx, col_name in enumerate(df.columns):
-            if _is_unnamed_column(col_name) or col_idx > 0:
-                if len(df) > 0:
-                    val = df.iloc[0, col_idx]
-                    if pd.notna(val) and isinstance(val, (int, float)):
-                        numeric_col_indices.append(col_idx)
-        
-        if len(numeric_col_indices) >= 2:
-            current_year = 2023
-            for i, col_idx in enumerate(reversed(numeric_col_indices)):
-                year = current_year - i
-                if 2019 <= year <= 2030:
-                    year_columns[col_idx] = str(year)
-    
-    current_chunk = f"[SHEET: {sheet_name}]\n"
-    has_numeric = False
-    processed_rows = 0
-    skipped_rows = 0
+    log(f"      Processing {len(df)} rows, {len(df.columns)} columns")
     
     for idx, row in df.iterrows():
-        if row.isna().all():
-            skipped_rows += 1
+        # Boş satırları atla
+        non_empty_values = [v for v in row.values if pd.notna(v) and str(v).strip() != '']
+        if len(non_empty_values) == 0:
             continue
         
-        metric_name = _extract_metric_name(row, df.columns)
-        if not metric_name:
-            skipped_rows += 1
-            continue
+        # Her satır için chunk oluştur: "col1: val1, col2: val2, ..."
+        row_parts = []
+        for col_name, value in row.items():
+            if pd.notna(value) and str(value).strip() != '':
+                row_parts.append(f"{col_name}: {value}")
         
-        row_parts = [f"Metrik: {metric_name}"]
-        numeric_count = 0
+        chunk_text = ", ".join(row_parts)
         
-        for col_idx, col_name in enumerate(df.columns):
-            try:
-                val = row.iloc[col_idx] if hasattr(row, 'iloc') else row[col_name]
-                
-                if pd.notna(val) and isinstance(val, (int, float)) and not isinstance(val, bool):
-                    has_numeric = True
-                    numeric_count += 1
-                    
-                    if isinstance(val, float):
-                        if abs(val) < 0.01 and val != 0:
-                            formatted = f"{val:.6f}"
-                        elif abs(val) < 1 and val != 0:
-                            formatted = f"{val:.4f}"
-                        elif abs(val) < 100:
-                            formatted = f"{val:.2f}"
-                        else:
-                            formatted = f"{val:,.2f}"
-                    else:
-                        formatted = f"{val:,}"
-                    
-                    if col_idx in year_columns:
-                        year = year_columns[col_idx]
-                        row_parts.append(f"{year}: {formatted}")
-                    elif not _is_unnamed_column(col_name):
-                        row_parts.append(f"[{col_name}: {formatted}]")
-                    else:
-                        row_parts.append(f"[Değer: {formatted}]")
-            except:
-                continue
+        # DocumentChunk oluştur
+        chunk = DocumentChunk(
+    text=chunk_text,
+    source=filename,
+    source_type='excel',
+    page=None,
+    metadata={
+        'sheet_name': sheet_name,
+        'row_range': str(idx),
+        'row_count': 1
+    },
+    is_numeric=False)
         
-        if len(row_parts) == 1:
-            skipped_rows += 1
-            continue
-        
-        row_text = " | ".join(row_parts) + "\n"
-        processed_rows += 1
-        
-        if len(current_chunk) + len(row_text) > CHUNK_SIZE:
-            if len(current_chunk) > len(f"[SHEET: {sheet_name}]\n"):
-                chunks.append(DocumentChunk(
-                    text=current_chunk.strip(),
-                    source=filename,
-                    source_type="excel",
-                    metadata={
-                        "sheet": sheet_name,
-                        "header_row": header_row_idx,
-                        "rows_processed": processed_rows
-                    },
-                    is_numeric=has_numeric
-                ))
-            current_chunk = f"[SHEET: {sheet_name}]\n{row_text}"
-            has_numeric = False
-        else:
-            current_chunk += row_text
+        chunks.append(chunk)
     
-    if len(current_chunk) > len(f"[SHEET: {sheet_name}]\n"):
-        chunks.append(DocumentChunk(
-            text=current_chunk.strip(),
-            source=filename,
-            source_type="excel",
-            metadata={
-                "sheet": sheet_name,
-                "header_row": header_row_idx,
-                "rows_processed": processed_rows
-            },
-            is_numeric=has_numeric
-        ))
-    
-    log(f"      ✅ Processed {processed_rows} rows")
+    log(f"      ✅ {len(chunks)} chunks created (1 chunk per row)")
     return chunks
 
 def _process_raw_dataframe(df_raw: pd.DataFrame, sheet_name: str, filename: str) -> List[DocumentChunk]:
-    """Fallback - Process raw DataFrame"""
+    """
+    Fallback: Header tespit edilemezse raw data olarak işle
+    """
     chunks = []
-    current_chunk = f"[SHEET: {sheet_name}]\n"
-    has_numeric = False
-    processed_rows = 0
+    log(f"      Processing raw data: {len(df_raw)} rows")
     
-    for row_idx in range(len(df_raw)):
-        row = df_raw.iloc[row_idx]
-        
-        if row.isna().all():
+    for idx, row in df_raw.iterrows():
+        # Boş satırları atla
+        non_empty = [cell for cell in row if pd.notna(cell) and str(cell).strip() != '']
+        if len(non_empty) == 0:
             continue
         
-        metric_name = None
-        numeric_values = []
+        # Basit format: değerleri birleştir
+        chunk_text = ", ".join([str(cell) for cell in non_empty])
         
-        for col_idx in range(len(row)):
-            val = row.iloc[col_idx]
-            
-            if pd.isna(val):
-                continue
-            
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                numeric_values.append((col_idx, val))
-            elif metric_name is None:
-                val_str = str(val).strip()
-                if len(val_str) > 0 and val_str.lower() != 'nan':
-                    metric_name = val_str
+        chunk = DocumentChunk(
+    text=chunk_text,
+    source=filename,
+    source_type='excel',
+    page=None,
+    metadata={
+        'sheet_name': sheet_name,
+        'row_range': str(idx),
+        'row_count': 1,
+        'is_raw': True
+    },
+    is_numeric=False
+)
+
         
-        if not metric_name or len(numeric_values) == 0:
-            continue
-        
-        row_parts = [f"Metrik: {metric_name}"]
-        for col_idx, val in numeric_values:
-            if isinstance(val, float):
-                if abs(val) < 0.01 and val != 0:
-                    formatted = f"{val:.6f}"
-                elif abs(val) < 1:
-                    formatted = f"{val:.4f}"
-                else:
-                    formatted = f"{val:.2f}"
-            else:
-                formatted = str(val)
-            
-            row_parts.append(f"[Col{col_idx}: {formatted}]")
-            has_numeric = True
-        
-        row_text = " | ".join(row_parts) + "\n"
-        processed_rows += 1
-        
-        if len(current_chunk) + len(row_text) > CHUNK_SIZE:
-            if len(current_chunk) > len(f"[SHEET: {sheet_name}]\n"):
-                chunks.append(DocumentChunk(
-                    text=current_chunk.strip(),
-                    source=filename,
-                    source_type="excel",
-                    metadata={
-                        "sheet": sheet_name,
-                        "processing_mode": "raw_fallback"
-                    },
-                    is_numeric=has_numeric
-                ))
-            current_chunk = f"[SHEET: {sheet_name}]\n{row_text}"
-            has_numeric = False
-        else:
-            current_chunk += row_text
+        chunks.append(chunk)
     
-    if len(current_chunk) > len(f"[SHEET: {sheet_name}]\n"):
-        chunks.append(DocumentChunk(
-            text=current_chunk.strip(),
-            source=filename,
-            source_type="excel",
-            metadata={
-                "sheet": sheet_name,
-                "processing_mode": "raw_fallback"
-            },
-            is_numeric=has_numeric
-        ))
-    
-    log(f"      ✅ RAW mode: {processed_rows} rows")
+    log(f"      ✅ {len(chunks)} raw chunks created")
     return chunks
 
 def extract_excel_chunks(excel_bytes: bytes, filename: str) -> List[DocumentChunk]:
-    """Two-stage Excel extraction"""
+    """
+    ✅ SADELEŞTİRİLMİŞ EXCEL EXTRACTION
+    
+    Değişiklikler:
+    - Yıl tespiti kaldırıldı (gereksiz karmaşıklık)
+    - Her satır = 1 chunk (basit format)
+    - Metadata sadeleştirildi
+    """
     chunks = []
     log(f"\n📊 Extracting Excel: {filename}")
     
@@ -685,16 +515,22 @@ def extract_excel_chunks(excel_bytes: bytes, filename: str) -> List[DocumentChun
                 df_raw = pd.read_excel(BytesIO(excel_bytes), sheet_name=sheet_name, header=None)
                 
                 header_row_idx = _detect_header_row(df_raw)
+                log(f"      📍 Header row: {header_row_idx}")
                 
-                if header_row_idx is not None:
-                    df = pd.read_excel(BytesIO(excel_bytes), sheet_name=sheet_name, header=header_row_idx)
-                else:
-                    df = pd.read_excel(BytesIO(excel_bytes), sheet_name=sheet_name, header=0)
-                    header_row_idx = 0
+                df = pd.read_excel(
+                    BytesIO(excel_bytes), 
+                    sheet_name=sheet_name, 
+                    header=header_row_idx
+                )
                 
                 df.columns = _clean_column_names(df.columns)
                 
-                sheet_chunks = _process_dataframe_rows(df, sheet_name, filename, header_row_idx, df_raw)
+                # Process rows (sadeleştirilmiş - artık df_raw gereksiz)
+                sheet_chunks = _process_dataframe_rows(
+                    df=df, 
+                    sheet_name=sheet_name, 
+                    filename=filename
+                )
                 
             except Exception as e:
                 log(f"      ⚠ Method 1 failed: {e}")
@@ -713,11 +549,24 @@ def extract_excel_chunks(excel_bytes: bytes, filename: str) -> List[DocumentChun
         
     except Exception as e:
         log(f"   ❌ Excel error: {e}")
+        import traceback
+        log(traceback.format_exc())
+    
+    log(f"\n{'='*60}")
+    log(f"✅ Excel extraction complete: {len(chunks)} total chunks")
+    
+    # Chunk preview
+    if chunks:
+        log(f"\n📋 Sample chunk (first chunk):")
+        preview = chunks[0].text[:500]
+        for line in preview.split('\n')[:10]:
+            log(f"   {line}")
+        if len(chunks[0].text) > 500:
+            log(f"   ... ({len(chunks[0].text)} total chars)")
     
     log(f"\n✅ Excel extraction complete: {len(chunks)} total chunks\n")
     
     return chunks
-
 # ============================================================================
 # EMBEDDING & LLM API
 # ============================================================================
@@ -1492,12 +1341,12 @@ class AgenticPipeline:
         """Universal prompt for ANY question type from ANY source"""
         return f"""You are an EXPERT ANALYST answering questions based on provided context.
 
-**QUESTION:** {question}
+**SORU:** {question}
 
 **CONTEXT:**
 {context}
 
-**INSTRUCTIONS:**
+**TALİMATLAR:**
 
 1. **READ** the question carefully
 2. **FIND** relevant information in the context
@@ -1527,37 +1376,38 @@ class AgenticPipeline:
         options = "\n".join([f"{a.get('answerId')}) {a.get('answerDescription')}" for a in answers])
         return f"""Multi-choice question. Multiple answers may be correct.
 
-QUESTION: {question}
+SORU: {question}
 
-OPTIONS:
+SEÇENEKLER:
 {options}
 
-CONTEXT:
+BAĞLAM:
 {context}
 
 Return correct options (e.g., "A, C").
 
-ANSWER:"""
+CEVAP:"""
     
     def _build_singlechoice_prompt(self, question: str, answers: List[Dict], context: str) -> str:
         choices = "\n".join([f"{a.get('answerId')}) {a.get('answerDescription')}" for a in answers])
         return f"""Single-choice question.
 
-QUESTION: {question}
+SORU: {question}
 
-CHOICES:
+SEÇENEKLER:
 {choices}
 
-CONTEXT:
+BAĞLAM:
 {context}
 
-Select the best match.
+En iyi eşleşmeyi seç.
+Cevabı Türkçe ver.
 
-ANSWER:"""
+CEVAP:"""
     
     def _postprocess_answer(self, answer: str, qtype: str) -> str:
         if not answer or len(answer.strip()) < 2:
-            return "Information not found"
+            return "Bilgi bulunamadı"
         
         answer = answer.strip()
         
