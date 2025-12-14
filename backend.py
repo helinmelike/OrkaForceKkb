@@ -3,7 +3,7 @@ import json
 import pandas as pd
 import numpy as np
 from typing import List, Dict, Any, Optional, Tuple
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, VectorParams, PointStruct
 import requests
@@ -16,6 +16,8 @@ import time
 import asyncio
 import concurrent.futures
 from threading import Lock
+from collections import Counter
+import string
 
 try:
     from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig, CacheMode
@@ -25,7 +27,6 @@ except ImportError:
     print("⚠ Crawl4AI not available")
 
 from sentence_transformers import CrossEncoder
-from collections import Counter
 import pdfplumber
 import sys
 
@@ -54,14 +55,75 @@ WEB_SCRAPE_TIMEOUT = 20
 MAX_EMBEDDING_WORKERS = 4
 
 # Fallback thresholds
-WEB_CONFIDENCE_THRESHOLD = 0.6
+WEB_CONFIDENCE_THRESHOLD = 0.5
 EXCEL_CONFIDENCE_THRESHOLD = 0.3
+PDF_CONFIDENCE_THRESHOLD = 0.3
+LOW_SCORE_THRESHOLD = 0.15  # If both PDF and Excel below this, try web
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
 
 def sigmoid(x):
     return 1 / (1 + np.exp(-x))
+
+# ============================================================================
+# KEYWORD EXTRACTION UTILITY
+# ============================================================================
+
+def extract_keywords_from_text(text: str, top_n: int = 10) -> List[str]:
+    """Extract important keywords from text using frequency analysis (INCLUDES YEARS AND NUMBERS)"""
+    
+    turkish_stop_words = {
+        'bir', 'bu', 'şu', 've', 'veya', 'ile', 'için', 'gibi', 'kadar', 
+        'daha', 'çok', 'az', 'en', 'da', 'de', 'ta', 'te', 'den', 'dan',
+        'ne', 'nedir', 'nasıl', 'niçin', 'neden', 'kim', 'kime', 'nerede',
+        'var', 'yok', 'olan', 'olarak', 'ise', 'eğer', 'ancak', 'fakat',
+        'ama', 'lakin', 'ya', 'hem', 'ki', 'mi', 'mu', 'mü', 'mı',
+        'the', 'is', 'at', 'which', 'on', 'and', 'or', 'of', 'to', 'in',
+        'a', 'an', 'as', 'by', 'for', 'from', 'has', 'he', 'it', 'its',
+        'that', 'this', 'was', 'will', 'with', 'are', 'be', 'been', 'but',
+        'can', 'could', 'do', 'does', 'did', 'have', 'had', 'may', 'might',
+        'must', 'shall', 'should', 'would', 'not', 'no', 'yes'
+    }
+    
+    text = text.lower()
+    text = ''.join(char if char not in string.punctuation else ' ' for char in text)
+    words = text.split()
+    
+    filtered_words = []
+    year_pattern = r'^(201[9]|202[0-9]|2030)$'  # Match years 2019-2030
+    
+    for word in words:
+        # Skip if too short
+        if len(word) <= 2:
+            continue
+        
+        # Skip stop words
+        if word in turkish_stop_words:
+            continue
+        
+        # ✅ KEEP YEARS (2019-2030)
+        if re.match(year_pattern, word):
+            filtered_words.append(word)
+            continue
+        
+        # ✅ KEEP ALPHANUMERIC words (e.g., "kapsam1", "scope2")
+        if word.isalnum() and not word.isdigit():
+            filtered_words.append(word)
+            continue
+        
+        # ✅ KEEP PURE ALPHABETIC words
+        if word.isalpha():
+            filtered_words.append(word)
+            continue
+    
+    if not filtered_words:
+        return []
+    
+    word_freq = Counter(filtered_words)
+    top_words = [word for word, count in word_freq.most_common(top_n)]
+    
+    return top_words
 
 # ============================================================================
 # DATA CLASSES
@@ -75,6 +137,12 @@ class DocumentChunk:
     page: Optional[int] = None
     metadata: Optional[Dict] = None
     is_numeric: bool = False
+    keywords: List[str] = field(default_factory=list)
+    
+    def __post_init__(self):
+        """Extract keywords after initialization"""
+        if not self.keywords:
+            self.keywords = extract_keywords_from_text(self.text, top_n=15)
 
 @dataclass
 class RoutingDecision:
@@ -281,7 +349,6 @@ def _detect_header_row(df_raw: pd.DataFrame, max_rows: int = 20) -> Optional[int
         row = df_raw.iloc[row_idx]
         
         if row.isna().all():
-            log(f"         Row {row_idx}: Tamamen boş (skip)")
             continue
         
         non_null_cells = row.notna().sum()
@@ -308,9 +375,6 @@ def _detect_header_row(df_raw: pd.DataFrame, max_rows: int = 20) -> Optional[int
         
         score = string_density + keyword_bonus
         
-        log(f"         Row {row_idx}: strings={string_cells}/{non_null_cells}, "
-            f"density={string_density:.2f}, bonus={keyword_bonus:.2f}, SCORE={score:.2f}")
-        
         if score > best_score:
             best_score = score
             best_row_idx = row_idx
@@ -319,7 +383,7 @@ def _detect_header_row(df_raw: pd.DataFrame, max_rows: int = 20) -> Optional[int
         log(f"      ✅ Header detected: Row {best_row_idx} (score: {best_score:.2f})")
         return best_row_idx
     
-    log(f"      ⚠ Header bulunamadı (best: {best_score:.2f}), row 0 kullanılacak")
+    log(f"      ⚠ Header bulunamadı, row 0 kullanılacak")
     return None
 
 def _clean_column_names(columns) -> List[str]:
@@ -382,22 +446,13 @@ def _extract_metric_name(row: pd.Series, columns: List[str]) -> Optional[str]:
     
     return None
 
-# ============================================================================
-# EXCEL EXTRACTION - MAIN PROCESSING
-# ============================================================================
-
 def _process_dataframe_rows(df: pd.DataFrame, sheet_name: str, filename: str, 
                             header_row_idx: int, df_raw: pd.DataFrame = None) -> List[DocumentChunk]:
-    """
-    ✅ GÜNCEL: Yıl bilgisiyle chunk oluşturma
-    """
+    """Process DataFrame rows with year detection"""
     chunks = []
     
-    # 🆕 YIL SÜTUNLARINI TESPIT ET
     year_pattern = r'\b(201[9]|202[0-9]|2030)\b'
-    year_columns = {}  # {col_idx: year_string}
-    
-    log(f"      🔍 Detecting year columns from raw header row {header_row_idx}...")
+    year_columns = {}
     
     if df_raw is not None and header_row_idx < len(df_raw):
         header_row = df_raw.iloc[header_row_idx]
@@ -409,12 +464,8 @@ def _process_dataframe_rows(df: pd.DataFrame, sheet_name: str, filename: str,
                 if year_match:
                     year = year_match.group(0)
                     year_columns[col_idx] = year
-                    log(f"         → Col {col_idx}: {year}")
     
-    # 🆕 Merged header kontrolü
     if not year_columns and df_raw is not None:
-        log(f"      🔍 Checking for merged headers (multi-row)...")
-        
         for check_row_idx in range(min(3, len(df_raw))):
             if check_row_idx == header_row_idx:
                 continue
@@ -427,58 +478,38 @@ def _process_dataframe_rows(df: pd.DataFrame, sheet_name: str, filename: str,
                     if year_match:
                         year = year_match.group(0)
                         year_columns[col_idx] = year
-                        log(f"         → Col {col_idx}: {year} (from row {check_row_idx})")
     
-    # 🆕 FALLBACK: Column index'e göre yıl tahmin et
     if not year_columns:
-        log(f"      ⚠️ No year columns found, using fallback estimation...")
-        
-        # Numeric sütunları say
         numeric_col_indices = []
         for col_idx, col_name in enumerate(df.columns):
             if _is_unnamed_column(col_name) or col_idx > 0:
-                # İlk data satırına bak
                 if len(df) > 0:
                     val = df.iloc[0, col_idx]
                     if pd.notna(val) and isinstance(val, (int, float)):
                         numeric_col_indices.append(col_idx)
         
         if len(numeric_col_indices) >= 2:
-            # Son yıldan başlayarak geriye say
             current_year = 2023
             for i, col_idx in enumerate(reversed(numeric_col_indices)):
                 year = current_year - i
                 if 2019 <= year <= 2030:
                     year_columns[col_idx] = str(year)
-                    log(f"         → Col {col_idx}: {year} (estimated)")
     
-    if year_columns:
-        log(f"      ✅ Final year columns: {sorted(year_columns.items())}")
-    else:
-        log(f"      ❌ Could not detect year columns")
-    
-    # CHUNK OLUŞTURMA
     current_chunk = f"[SHEET: {sheet_name}]\n"
     has_numeric = False
     processed_rows = 0
     skipped_rows = 0
-    
-    log(f"      🔄 Processing data rows...")
     
     for idx, row in df.iterrows():
         if row.isna().all():
             skipped_rows += 1
             continue
         
-        # Metric adı
         metric_name = _extract_metric_name(row, df.columns)
         if not metric_name:
             skipped_rows += 1
-            if skipped_rows <= 3:
-                log(f"         Row {idx}: Metric adı yok, skip")
             continue
         
-        # 🆕 YIL BİLGİSİYLE satır oluştur
         row_parts = [f"Metrik: {metric_name}"]
         numeric_count = 0
         
@@ -490,7 +521,6 @@ def _process_dataframe_rows(df: pd.DataFrame, sheet_name: str, filename: str,
                     has_numeric = True
                     numeric_count += 1
                     
-                    # Format number
                     if isinstance(val, float):
                         if abs(val) < 0.01 and val != 0:
                             formatted = f"{val:.6f}"
@@ -503,7 +533,6 @@ def _process_dataframe_rows(df: pd.DataFrame, sheet_name: str, filename: str,
                     else:
                         formatted = f"{val:,}"
                     
-                    # 🆕 YIL BİLGİSİ EKLE
                     if col_idx in year_columns:
                         year = year_columns[col_idx]
                         row_parts.append(f"{year}: {formatted}")
@@ -516,19 +545,11 @@ def _process_dataframe_rows(df: pd.DataFrame, sheet_name: str, filename: str,
         
         if len(row_parts) == 1:
             skipped_rows += 1
-            if skipped_rows <= 3:
-                log(f"         Row {idx}: Numeric data yok, skip")
             continue
         
         row_text = " | ".join(row_parts) + "\n"
         processed_rows += 1
         
-        # Debug: İlk 3 satır
-        if processed_rows <= 3:
-            log(f"         Row {idx}: ✅ {metric_name} ({numeric_count} values)")
-            log(f"            → {row_text.strip()[:150]}...")
-        
-        # Chunk creation
         if len(current_chunk) + len(row_text) > CHUNK_SIZE:
             if len(current_chunk) > len(f"[SHEET: {sheet_name}]\n"):
                 chunks.append(DocumentChunk(
@@ -547,7 +568,6 @@ def _process_dataframe_rows(df: pd.DataFrame, sheet_name: str, filename: str,
         else:
             current_chunk += row_text
     
-    # Final chunk
     if len(current_chunk) > len(f"[SHEET: {sheet_name}]\n"):
         chunks.append(DocumentChunk(
             text=current_chunk.strip(),
@@ -561,17 +581,15 @@ def _process_dataframe_rows(df: pd.DataFrame, sheet_name: str, filename: str,
             is_numeric=has_numeric
         ))
     
-    log(f"      ✅ Standard method: {processed_rows} rows processed, {skipped_rows} rows skipped")
+    log(f"      ✅ Processed {processed_rows} rows")
     return chunks
 
 def _process_raw_dataframe(df_raw: pd.DataFrame, sheet_name: str, filename: str) -> List[DocumentChunk]:
-    """Fallback - Process raw DataFrame without header detection"""
+    """Fallback - Process raw DataFrame"""
     chunks = []
     current_chunk = f"[SHEET: {sheet_name}]\n"
     has_numeric = False
     processed_rows = 0
-    
-    log(f"      🔄 RAW mode: Processing each row independently...")
     
     for row_idx in range(len(df_raw)):
         row = df_raw.iloc[row_idx]
@@ -616,9 +634,6 @@ def _process_raw_dataframe(df_raw: pd.DataFrame, sheet_name: str, filename: str)
         row_text = " | ".join(row_parts) + "\n"
         processed_rows += 1
         
-        if processed_rows <= 3:
-            log(f"         Row {row_idx}: ✅ {metric_name} ({len(numeric_values)} values)")
-        
         if len(current_chunk) + len(row_text) > CHUNK_SIZE:
             if len(current_chunk) > len(f"[SHEET: {sheet_name}]\n"):
                 chunks.append(DocumentChunk(
@@ -648,16 +663,13 @@ def _process_raw_dataframe(df_raw: pd.DataFrame, sheet_name: str, filename: str)
             is_numeric=has_numeric
         ))
     
-    log(f"      ✅ RAW mode: {processed_rows} rows processed")
+    log(f"      ✅ RAW mode: {processed_rows} rows")
     return chunks
 
 def extract_excel_chunks(excel_bytes: bytes, filename: str) -> List[DocumentChunk]:
-    """
-    ✅ GÜNCEL: TWO-STAGE EXCEL EXTRACTION with year detection
-    """
+    """Two-stage Excel extraction"""
     chunks = []
     log(f"\n📊 Extracting Excel: {filename}")
-    log("="*60)
     
     try:
         xl_file = pd.ExcelFile(BytesIO(excel_bytes))
@@ -666,58 +678,30 @@ def extract_excel_chunks(excel_bytes: bytes, filename: str) -> List[DocumentChun
         
         for sheet_idx, sheet_name in enumerate(xl_file.sheet_names):
             log(f"\n   📑 Sheet {sheet_idx+1}/{total_sheets}: '{sheet_name}'")
-            log("   " + "-"*56)
             
             sheet_chunks = []
             
-            # ====================================================================
-            # METHOD 1: SMART HEADER DETECTION
-            # ====================================================================
             try:
                 df_raw = pd.read_excel(BytesIO(excel_bytes), sheet_name=sheet_name, header=None)
-                log(f"      Raw shape: {df_raw.shape} ({df_raw.shape[0]} rows, {df_raw.shape[1]} cols)")
                 
                 header_row_idx = _detect_header_row(df_raw)
                 
                 if header_row_idx is not None:
-                    log(f"      📍 Header row: {header_row_idx}")
-                    df = pd.read_excel(
-                        BytesIO(excel_bytes), 
-                        sheet_name=sheet_name, 
-                        header=header_row_idx
-                    )
+                    df = pd.read_excel(BytesIO(excel_bytes), sheet_name=sheet_name, header=header_row_idx)
                 else:
-                    log(f"      ⚠ Header bulunamadı, row 0 varsayıldı")
                     df = pd.read_excel(BytesIO(excel_bytes), sheet_name=sheet_name, header=0)
                     header_row_idx = 0
                 
-                log(f"      DataFrame after header: {df.shape}")
-                log(f"      Columns (first 10): {list(df.columns)[:10]}")
-                
-                # Clean column names
                 df.columns = _clean_column_names(df.columns)
-                log(f"      Cleaned columns (first 10): {list(df.columns)[:10]}")
                 
-                # 🆕 df_raw'ı da geç
-                sheet_chunks = _process_dataframe_rows(
-                    df=df, 
-                    sheet_name=sheet_name, 
-                    filename=filename, 
-                    header_row_idx=header_row_idx,
-                    df_raw=df_raw  # 🆕 YIL TESPİTİ İÇİN
-                )
+                sheet_chunks = _process_dataframe_rows(df, sheet_name, filename, header_row_idx, df_raw)
                 
             except Exception as e:
                 log(f"      ⚠ Method 1 failed: {e}")
-                import traceback
-                log(f"      {traceback.format_exc()}")
                 sheet_chunks = []
             
-            # ====================================================================
-            # METHOD 2: RAW FALLBACK (if Method 1 produced 0 chunks)
-            # ====================================================================
             if len(sheet_chunks) == 0:
-                log(f"      🔄 Fallback: Raw data processing...")
+                log(f"      🔄 Fallback: Raw processing...")
                 try:
                     df_raw = pd.read_excel(BytesIO(excel_bytes), sheet_name=sheet_name, header=None)
                     sheet_chunks = _process_raw_dataframe(df_raw, sheet_name, filename)
@@ -725,26 +709,12 @@ def extract_excel_chunks(excel_bytes: bytes, filename: str) -> List[DocumentChun
                     log(f"      ❌ Fallback failed: {e}")
             
             chunks.extend(sheet_chunks)
-            log(f"      📦 Generated {len(sheet_chunks)} chunks from this sheet")
+            log(f"      📦 Generated {len(sheet_chunks)} chunks")
         
     except Exception as e:
         log(f"   ❌ Excel error: {e}")
-        import traceback
-        log(traceback.format_exc())
     
-    log(f"\n{'='*60}")
-    log(f"✅ Excel extraction complete: {len(chunks)} total chunks")
-    
-    # Chunk preview
-    if chunks:
-        log(f"\n📋 Sample chunk (first chunk):")
-        preview = chunks[0].text[:800]
-        for line in preview.split('\n')[:15]:
-            log(f"   {line}")
-        if len(chunks[0].text) > 800:
-            log(f"   ... ({len(chunks[0].text)} total chars)")
-    
-    log(f"{'='*60}\n")
+    log(f"\n✅ Excel extraction complete: {len(chunks)} total chunks\n")
     
     return chunks
 
@@ -837,13 +807,12 @@ def call_llm(prompt: str, max_tokens: int = 1000) -> str:
         )
         
         if response.status_code != 200:
-            log(f"⚠ LLM API returned status {response.status_code}")
             return "Calculation failed - API error"
         
         try:
             result = response.json()
         except json.JSONDecodeError:
-            return "Calculation failed - Invalid response format"
+            return "Calculation failed - Invalid response"
         
         content = None
         
@@ -864,37 +833,15 @@ def call_llm(prompt: str, max_tokens: int = 1000) -> str:
                         content = delta.get("content")
         
         if content is None:
-            content = result.get("content")
+            content = result.get("content") or result.get("text") or result.get("response")
         
-        if content is None:
-            content = result.get("text")
-        
-        if content is None:
-            content = result.get("response")
-        
-        if content is None:
-            log(f"⚠ LLM returned null content")
+        if not content or not isinstance(content, str):
             return "Calculation failed - Empty response"
         
-        if not isinstance(content, str):
-            return "Calculation failed - Invalid content type"
-        
-        content = content.strip()
-        
-        if not content:
-            return "Calculation failed - Empty result"
-        
-        return content
+        return content.strip()
     
-    except requests.exceptions.Timeout:
-        return "Calculation failed - Request timeout"
-    
-    except requests.exceptions.RequestException:
-        return "Calculation failed - Network error"
-    
-    except Exception as e:
-        log(f"❌ LLM unexpected error: {e}")
-        return "Calculation failed - Unexpected error"
+    except Exception:
+        return "Calculation failed - Error"
 
 # ============================================================================
 # SEARCH ENGINE
@@ -938,7 +885,7 @@ class SearchEngine:
         similarities.sort(key=lambda x: x[1], reverse=True)
         top_candidates = similarities[:COSINE_TOP_K]
         
-        log(f"   ✅ Cosine similarity: {len(top_candidates)} candidates")
+        log(f"   ✅ Cosine: {len(top_candidates)} candidates")
         
         candidates = []
         for idx, score in top_candidates:
@@ -974,7 +921,7 @@ class SearchEngine:
         avg_score = sum(r.get("rerank_score", r.get("cosine_score", 0)) for r in reranked) / len(reranked) if reranked else 0
         confidence = min(0.95, avg_score * 1.5)
         
-        log(f"   🎯 Final results: {len(reranked)} chunks, confidence: {confidence:.2f}")
+        log(f"   🎯 Results: {len(reranked)} chunks, confidence: {confidence:.2f}")
         
         return SearchResult(
             chunks=reranked,
@@ -1017,21 +964,19 @@ class MultiURLWebAgent:
         self.url_list = url_list
         self.search_engine = search_engine
         self.url_chunks_cache = {}
-        log(f"\n🌐 Multi-URL Web Agent initialized with {len(url_list)} URLs")
+        log(f"\n🌐 Multi-URL Web Agent: {len(url_list)} URLs")
         for i, url in enumerate(url_list, 1):
             log(f"   {i}. {url}")
     
     def search(self, query: str, keywords: List[str], suggested_url: Optional[str] = None) -> SearchResult:
-        log(f"\n🌐 MULTI-URL WEB AGENT activated")
+        log(f"\n🌐 WEB AGENT activated")
         log(f"   Keywords: {keywords}")
-        log(f"   Suggested URL: {suggested_url if suggested_url else 'None'}")
         
         if suggested_url and suggested_url in self.url_list:
-            log(f"   🎯 Using router-suggested URL only")
             chunks = self._scrape_url_with_cache(suggested_url, keywords)
         else:
             selected_urls = self._select_relevant_urls(query, keywords)
-            log(f"   📍 Selected {len(selected_urls)} URLs for scraping")
+            log(f"   📍 Selected {len(selected_urls)} URLs")
             
             all_chunks = []
             for url in selected_urls:
@@ -1041,12 +986,11 @@ class MultiURLWebAgent:
             chunks = all_chunks
         
         if not chunks:
-            log(f"   ❌ No web content found")
+            log(f"   ❌ No web content")
             return SearchResult(chunks=[], confidence=0.0, sources=[])
         
-        log(f"   ✅ Total scraped chunks: {len(chunks)}")
+        log(f"   ✅ Scraped {len(chunks)} chunks")
         
-        log(f"   ⚡ Embedding chunks...")
         chunk_texts = [c.text for c in chunks]
         embeddings = get_embeddings_batch_parallel(chunk_texts)
         
@@ -1057,48 +1001,19 @@ class MultiURLWebAgent:
             kw_lower = keyword.lower()
             for url in self.url_list:
                 if kw_lower in url.lower():
-                    log(f"   🔍 Keyword match: {url}")
                     return [url]
         
-        topic_mapping = {
-            'kampanya': ['kampanya', 'indirim', 'promosyon'],
-            'ürün': ['urun', 'product'],
-            'haber': ['haber', 'news', 'blog'],
-            'sürdürülebilirlik': ['surdurulebilirlik', 'sustainability', 'csr'],
-            'kurumsal': ['kurumsal', 'hakkimizda', 'about']
-        }
-        
-        keyword_lower = ' '.join(keywords).lower()
-        query_lower = query.lower()
-        
-        matched_urls = []
-        for topic, patterns in topic_mapping.items():
-            for pattern in patterns:
-                if pattern in keyword_lower or pattern in query_lower:
-                    for url in self.url_list:
-                        if pattern in url.lower() and url not in matched_urls:
-                            matched_urls.append(url)
-                            log(f"   🎯 Topic match ({topic}): {url}")
-        
-        if matched_urls:
-            return matched_urls[:2]
-        
-        log(f"   📋 Using all URLs (max 3)")
         return self.url_list[:3]
     
     def _scrape_url_with_cache(self, url: str, keywords: List[str]) -> List[DocumentChunk]:
         if url in self.url_chunks_cache:
-            log(f"   💾 Using cached chunks for: {url}")
+            log(f"   💾 Cache: {url}")
             return self.url_chunks_cache[url]
         
         target_url = self._discover_subpage(url, keywords)
-        
-        log(f"   🕷️ Scraping: {target_url}")
         chunks = self._scrape_live(target_url)
-        
         self.url_chunks_cache[url] = chunks
         
-        log(f"   ✅ Scraped {len(chunks)} chunks from {url}")
         return chunks
     
     def _discover_subpage(self, base_url: str, keywords: List[str]) -> str:
@@ -1110,7 +1025,7 @@ class MultiURLWebAgent:
             soup = BeautifulSoup(response.content, 'html.parser')
             
             nav_links = []
-            for nav in soup.find_all(['nav', 'header', 'menu', 'footer']):
+            for nav in soup.find_all(['nav', 'header', 'menu']):
                 for link in nav.find_all('a', href=True):
                     href = link.get('href', '')
                     text = link.get_text(strip=True).lower()
@@ -1123,33 +1038,22 @@ class MultiURLWebAgent:
             best_score = 0
             
             for url, text, href in nav_links:
-                score = 0
-                for keyword in keywords:
-                    kw_lower = keyword.lower()
-                    if kw_lower in text.lower():
-                        score += 3
-                    if kw_lower in href.lower():
-                        score += 2
-                
+                score = sum(3 if kw.lower() in text else (2 if kw.lower() in href else 0) for kw in keywords)
                 if score > best_score:
                     best_score = score
                     best_url = url
             
-            if best_url != base_url:
-                log(f"   🔗 Subpage found: {best_url} (score: {best_score})")
-            
             return best_url
         
-        except Exception as e:
-            log(f"   ⚠ Subpage discovery failed: {e}")
+        except:
             return base_url
     
     def _scrape_live(self, url: str) -> List[DocumentChunk]:
         if CRAWL4AI_AVAILABLE:
             try:
                 return asyncio.run(self._crawl4ai_scrape(url))
-            except Exception as e:
-                log(f"   ⚠ Crawl4AI failed: {e}")
+            except:
+                pass
         
         return self._requests_scrape(url)
     
@@ -1188,7 +1092,7 @@ class MultiURLWebAgent:
                             text=chunk_text,
                             source=current_url,
                             source_type="web",
-                            metadata={"method": "crawl4ai", "base_url": base_url}
+                            metadata={"method": "crawl4ai"}
                         ))
                     
                     if depth < 1 and result.links:
@@ -1235,7 +1139,7 @@ class MultiURLWebAgent:
                             text=chunk_text,
                             source=current_url,
                             source_type="web",
-                            metadata={"method": "requests", "base_url": url}
+                            metadata={"method": "requests"}
                         ))
                 
                 if depth < 1:
@@ -1251,221 +1155,207 @@ class MultiURLWebAgent:
         return chunks
 
 # ============================================================================
-# SEMANTIC ROUTER
+# SEMANTIC ROUTER - PURE CONTENT-BASED (DÜZELTME: Tüm metodlar sınıf içinde)
 # ============================================================================
 
 class SemanticRouter:
-    def __init__(self, url_list: List[str]):
+    def __init__(self, url_list: List[str], 
+                 pdf_chunks: List[DocumentChunk] = None,
+                 excel_chunks: List[DocumentChunk] = None):
         self.url_list = url_list
+        
+        self.pdf_keywords = self._build_keyword_index(pdf_chunks) if pdf_chunks else set()
+        self.excel_keywords = self._build_keyword_index(excel_chunks) if excel_chunks else set()
+        
+        self.pdf_keyword_freq = self._build_keyword_frequency(pdf_chunks) if pdf_chunks else {}
+        self.excel_keyword_freq = self._build_keyword_frequency(excel_chunks) if excel_chunks else {}
+        
+        log(f"\n🔑 Content Index:")
+        log(f"   📄 PDF: {len(self.pdf_keywords)} keywords")
+        log(f"   📊 Excel: {len(self.excel_keywords)} keywords")
+        
+        if self.pdf_keywords:
+            top_pdf = self._get_top_keywords(self.pdf_keyword_freq, 15)
+            log(f"   📄 Top: {', '.join(top_pdf)}")
+        
+        if self.excel_keywords:
+            top_excel = self._get_top_keywords(self.excel_keyword_freq, 15)
+            log(f"   📊 Top: {', '.join(top_excel)}")
+    
+    def _build_keyword_index(self, chunks: List[DocumentChunk]) -> set:
+        all_keywords = set()
+        for chunk in chunks:
+            if chunk.keywords:
+                all_keywords.update(chunk.keywords)
+        return all_keywords
+    
+    def _build_keyword_frequency(self, chunks: List[DocumentChunk]) -> Dict[str, int]:
+        freq = {}
+        for chunk in chunks:
+            if chunk.keywords:
+                for kw in chunk.keywords:
+                    freq[kw] = freq.get(kw, 0) + 1
+        return freq
+    
+    def _get_top_keywords(self, freq_dict: Dict[str, int], n: int = 15) -> List[str]:
+        sorted_kw = sorted(freq_dict.items(), key=lambda x: x[1], reverse=True)
+        return [kw for kw, _ in sorted_kw[:n]]
     
     def route(self, question: str, question_metadata: Dict) -> RoutingDecision:
-        log(f"\n🧭 ROUTER: Analyzing question...")
+        log(f"\n🧭 ROUTER: Content-based matching...")
         
-        qtype = question_metadata.get("questionType", "text")
         question_lower = question.lower()
+        question_keywords = extract_keywords_from_text(question, top_n=10)
+        log(f"   🔍 Keywords: {question_keywords}")
         
-        # Keyword-based pre-routing
-        web_keywords = ['internet', 'sitesi', 'website', 'web', 'online', 'dijital', 
-                       'kampanya', 'ürün', 'product', 'haber', 'news', 'güncel']
+        # EXPLICIT WEB REFERENCE CHECK
+        explicit_web = any(phrase in question_lower for phrase in 
+                          ['internet sitesi', 'internet sitesinde', 'web sitesi', 'web sitesinde'])
         
-        has_web_keyword = any(kw in question_lower for kw in web_keywords)
-        is_existence_question = any(phrase in question_lower for phrase in 
-                                   ['var mı', 'var mi', 'mevcut mu', 'bulunuyor mu', 
-                                    'sunuluyor mu', 'yapılabiliyor mu'])
-        
-        if has_web_keyword and is_existence_question:
-            log(f"   🎯 KEYWORD MATCH: Web existence question detected")
-            keywords = self._extract_keywords(question)
+        if explicit_web:
+            log(f"   🌐 EXPLICIT WEB → Web")
             return RoutingDecision(
                 target_source="web",
-                confidence=0.9,
-                reasoning="Keyword match: website existence question",
-                keywords=keywords,
+                confidence=0.95,
+                reasoning="Explicit web reference",
+                keywords=question_keywords,
                 is_numeric=False,
                 is_temporal=False,
-                suggested_url=self._suggest_url(keywords)
+                suggested_url=self._suggest_url(question_keywords)
             )
         
-        numeric_keywords = ['kaç', 'ne kadar', 'yüzde', '%', 'oran', 'değişim', 
-                           'artış', 'azalış', 'toplam', 'total']
-        has_numeric = any(kw in question_lower for kw in numeric_keywords)
-        has_year = any(year in question for year in ['2019', '2020', '2021', '2022', '2023', '2024'])
+        # DATA INTENT DETECTION
+        data_intent_indicators = [
+            'kaç', 'toplam', 'yüzde', '%', 'oran', 'yılında', 'yılı',
+            'ne kadar', 'miktar', 'değer', 'sayı', 'adet',
+            'amount', 'total', 'percentage', 'rate', 'value', 'number'
+        ]
         
-        if has_numeric and has_year:
-            log(f"   🎯 KEYWORD MATCH: Numeric question with year")
-            keywords = self._extract_keywords(question)
-            return RoutingDecision(
-                target_source="excel",
-                confidence=0.85,
-                reasoning="Keyword match: numeric + year",
-                keywords=keywords,
-                is_numeric=True,
-                is_temporal=True,
-                suggested_url=None
-            )
+        has_data_intent = any(indicator in question_lower for indicator in data_intent_indicators)
+        years_in_question = re.findall(r'\b(201[9]|202[0-9]|2030)\b', question)
+        has_year_reference = len(years_in_question) > 0
+        is_data_question = has_data_intent or has_year_reference
         
-        # LLM routing
-        url_info = "\n".join([f"  - {url}" for url in self.url_list])
+        if is_data_question:
+            log(f"   📊 DATA INTENT DETECTED:")
+            log(f"      - Data keywords: {has_data_intent}")
+            log(f"      - Years found: {years_in_question if years_in_question else 'None'}")
         
-        prompt = f"""You are a RAG routing expert. Analyze the question and select the best data source.
-
-**DATA SOURCES:**
-- **EXCEL**: Numerical metrics, KPIs, rates, totals, statistics (emissions, energy, water, employee data, yearly numbers)
-- **PDF**: Strategic documents (vision, mission, policies, CEO message, board members, textual information)
-- **WEB**: Current information (campaigns, news, products, services, latest updates, website features)
-
-**AVAILABLE WEB URLs:**
-{url_info}
-
-**QUESTION:** {question}
-**QUESTION TYPE:** {qtype}
-
-**ROUTING RULES:**
-1. If question asks "how much", "how many", "rate", "total", "percentage", "change", or contains numbers → **EXCEL**
-2. If question asks "current", "latest", "campaign", "news", "today", "ürün", "kampanya", "internet sitesinde" → **WEB**
-3. If question asks "vision", "policy", "strategy", "who is", "board" → **PDF**
-4. If question type is "numeric" → **EXCEL**
-5. If question asks "var mı?" (exists?) about website features → **WEB**
-
-**URL SELECTION (if WEB is chosen):**
-- If question mentions specific topic (campaign/ürün/haber), select the most relevant URL
-- Keywords like "kampanya" → look for URL containing "kampanya"
-- Keywords like "ürün" → look for URL containing "urun" or "product"
-- If no specific match, suggest the main/homepage URL
-
-**RETURN ONLY JSON (no explanation, no markdown):**
-{{
-  "target_source": "excel" | "pdf" | "web",
-  "confidence": 0.85,
-  "reasoning": "Brief reason",
-  "keywords": ["keyword1", "keyword2"],
-  "is_numeric": true/false,
-  "is_temporal": true/false,
-  "suggested_url": "https://..." (only if target_source is "web", otherwise null)
-}}"""
+        # PURE KEYWORD MATCHING
+        pdf_score = self._calculate_match_score(question_keywords, self.pdf_keyword_freq)
+        excel_score = self._calculate_match_score(question_keywords, self.excel_keyword_freq)
         
-        try:
-            response = call_llm(prompt, max_tokens=400)
+        log(f"   📊 Raw Scores: PDF={pdf_score:.3f}, Excel={excel_score:.3f}")
+        
+        # APPLY DATA INTENT BOOST
+        if is_data_question:
+            excel_boost_factor = 2.5
+            pdf_penalty_factor = 0.8
             
-            if "Calculation failed" in response or not response or len(response.strip()) < 10:
-                log(f"   ⚠ Router LLM failed, using KEYWORD FALLBACK")
-                return self._keyword_fallback_routing(question, qtype)
+            excel_score = excel_score * excel_boost_factor
+            pdf_score = pdf_score * pdf_penalty_factor
             
-            response = re.sub(r'```json\s*', '', response, flags=re.IGNORECASE)
-            response = re.sub(r'```', '', response).strip()
-            
-            json_match = re.search(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}', response)
-            if json_match:
-                response = json_match.group(0)
-            
-            parsed = json.loads(response)
-            
-            decision = RoutingDecision(
-                target_source=parsed.get("target_source", "pdf"),
-                confidence=float(parsed.get("confidence", 0.6)),
-                reasoning=parsed.get("reasoning", "LLM routing"),
-                keywords=parsed.get("keywords", []),
-                is_numeric=parsed.get("is_numeric", False),
-                is_temporal=parsed.get("is_temporal", False),
-                suggested_url=parsed.get("suggested_url")
-            )
-            
-            log(f"   ✅ Route: {decision.target_source.upper()} (conf: {decision.confidence:.2f})")
-            log(f"   📌 Keywords: {decision.keywords}")
-            if decision.suggested_url:
-                log(f"   🎯 Suggested URL: {decision.suggested_url}")
-            
-            return decision
+            log(f"   🚀 DATA BOOST APPLIED:")
+            log(f"      - Excel: {excel_score / excel_boost_factor:.3f} → {excel_score:.3f} (×{excel_boost_factor})")
+            log(f"      - PDF: {pdf_score / pdf_penalty_factor:.3f} → {pdf_score:.3f} (×{pdf_penalty_factor})")
         
-        except Exception as e:
-            log(f"   ⚠ Router parsing failed: {e}, using KEYWORD FALLBACK")
-            return self._keyword_fallback_routing(question, qtype)
-    
-    def _keyword_fallback_routing(self, question: str, qtype: str) -> RoutingDecision:
-        question_lower = question.lower()
-        keywords = self._extract_keywords(question)
+        log(f"   📊 Final Scores: PDF={pdf_score:.3f}, Excel={excel_score:.3f}, Diff={abs(excel_score - pdf_score):.3f}")
         
-        web_keywords = ['internet', 'sitesi', 'website', 'kampanya', 'ürün', 'dijital', 
-                       'online', 'güncel', 'var mı', 'mevcut']
+        score_diff = abs(excel_score - pdf_score)
         
-        excel_keywords = ['kaç', 'yüzde', 'oran', 'değişim', 'toplam', 'total', 
-                         '2019', '2020', '2021', '2022', '2023', '2024']
+        # DECISION LOGIC
+        if score_diff > 0.2 or max(pdf_score, excel_score) > 0.4:
+            if excel_score > pdf_score:
+                log(f"   ✅ EXCEL (clear winner)")
+                return RoutingDecision(
+                    target_source="excel",
+                    confidence=min(0.95, excel_score),
+                    reasoning=f"Excel {excel_score:.2f} > PDF {pdf_score:.2f}" + 
+                             (" [DATA BOOST]" if is_data_question else ""),
+                    keywords=question_keywords,
+                    is_numeric=has_data_intent,
+                    is_temporal=has_year_reference,
+                    suggested_url=None
+                )
+            else:
+                log(f"   ✅ PDF (clear winner)")
+                return RoutingDecision(
+                    target_source="pdf",
+                    confidence=min(0.95, pdf_score),
+                    reasoning=f"PDF {pdf_score:.2f} > Excel {excel_score:.2f}",
+                    keywords=question_keywords,
+                    is_numeric=False,
+                    is_temporal=False,
+                    suggested_url=None
+                )
         
-        web_score = sum(1 for kw in web_keywords if kw in question_lower)
-        excel_score = sum(1 for kw in excel_keywords if kw in question_lower)
-        
-        if web_score > excel_score:
+        # Both low → try web
+        if pdf_score < LOW_SCORE_THRESHOLD and excel_score < LOW_SCORE_THRESHOLD:
+            log(f"   ⚠️ Both low → Try Web")
             return RoutingDecision(
                 target_source="web",
-                confidence=0.7,
-                reasoning="Keyword fallback: web indicators",
-                keywords=keywords,
+                confidence=0.5,
+                reasoning="Low PDF/Excel match",
+                keywords=question_keywords,
                 is_numeric=False,
                 is_temporal=False,
-                suggested_url=self._suggest_url(keywords)
+                suggested_url=self._suggest_url(question_keywords)
             )
-        elif excel_score > 0 or qtype == "numeric":
+        
+        # Tie → higher score
+        if excel_score >= pdf_score:
+            log(f"   📊 Tie → Excel")
             return RoutingDecision(
                 target_source="excel",
-                confidence=0.7,
-                reasoning="Keyword fallback: numeric indicators",
-                keywords=keywords,
-                is_numeric=True,
-                is_temporal=True,
+                confidence=max(0.5, excel_score),
+                reasoning=f"Tie: Excel {excel_score:.2f}" + 
+                         (" [DATA BOOST]" if is_data_question else ""),
+                keywords=question_keywords,
+                is_numeric=has_data_intent,
+                is_temporal=has_year_reference,
                 suggested_url=None
             )
         else:
+            log(f"   📄 Tie → PDF")
             return RoutingDecision(
                 target_source="pdf",
-                confidence=0.6,
-                reasoning="Keyword fallback: default PDF",
-                keywords=keywords,
+                confidence=max(0.5, pdf_score),
+                reasoning=f"Tie: PDF {pdf_score:.2f}",
+                keywords=question_keywords,
                 is_numeric=False,
                 is_temporal=False,
                 suggested_url=None
             )
     
-    def _extract_keywords(self, question: str) -> List[str]:
-        stop_words = ['nedir', 'ne', 'kaç', 'yüzde', 'olan', 'var', 'mı', 'mi', 'mu', 'mü',
-                     'için', 'ile', 've', 'veya', 'da', 'de', 'ta', 'te']
+    def _calculate_match_score(self, question_keywords: List[str], 
+                               source_freq: Dict[str, int]) -> float:
+        if not question_keywords or not source_freq:
+            return 0.0
         
-        words = question.lower().split()
-        keywords = []
+        total_score = 0.0
+        max_freq = max(source_freq.values()) if source_freq else 1
         
-        for word in words:
-            word = word.strip('.,?!:;')
-            if len(word) > 2 and word not in stop_words:
-                keywords.append(word)
+        for kw in question_keywords:
+            if kw in source_freq:
+                match_score = 0.5
+                importance_score = 0.5 * (source_freq[kw] / max_freq)
+                total_score += (match_score + importance_score)
         
-        return keywords[:5]
+        return total_score / len(question_keywords)
     
     def _suggest_url(self, keywords: List[str]) -> Optional[str]:
         if not keywords or not self.url_list:
             return self.url_list[0] if self.url_list else None
         
-        patterns = {
-            'kampanya': 'kampanya',
-            'campaign': 'kampanya',
-            'ürün': 'urun',
-            'product': 'product',
-            'haber': 'haber',
-            'news': 'news',
-            'blog': 'blog',
-            'dijital': 'dijital',
-            'internet': 'internet'
-        }
-        
         for keyword in keywords:
-            for key_pattern, url_pattern in patterns.items():
-                if key_pattern in keyword.lower():
-                    for url in self.url_list:
-                        if url_pattern in url.lower():
-                            return url
+            for url in self.url_list:
+                if keyword.lower() in url.lower():
+                    return url
         
-        return self.url_list[0] if self.url_list else None
+        return self.url_list[0]
 
 # ============================================================================
-# AGENTIC PIPELINE
+# AGENTIC PIPELINE - WITH WEB FALLBACK
 # ============================================================================
 
 class AgenticPipeline:
@@ -1479,7 +1369,7 @@ class AgenticPipeline:
         self.excel_embeddings = excel_embeddings
         
         self.search_engine = search_engine
-        self.router = SemanticRouter(web_urls)
+        self.router = SemanticRouter(web_urls, pdf_chunks=pdf_chunks, excel_chunks=excel_chunks)
         self.multi_web_agent = MultiURLWebAgent(web_urls, search_engine)
     
     def execute(self, question: str, question_data: Dict) -> AnswerResult:
@@ -1492,77 +1382,49 @@ class AgenticPipeline:
         routing_decision = self.router.route(question, question_data)
         primary_source = routing_decision.target_source
         
-        question_lower = question.lower()
-        is_existence_question = any(phrase in question_lower for phrase in 
-                                   ['var mı', 'var mi', 'mevcut mu', 'bulunuyor mu', 
-                                    'sunuluyor mu', 'yapılabiliyor mu'])
-        
-        search_result, source_used = self._execute_primary_search(
+        # Try primary source
+        search_result, source_used = self._execute_search(
             question, routing_decision, primary_source
         )
         
-        should_fallback = False
-        fallback_reason = ""
-        
-        if primary_source == "web":
-            if is_existence_question and search_result.confidence < WEB_CONFIDENCE_THRESHOLD:
-                log(f"\n🚫 WEB EXISTENCE QUESTION: Not found (conf: {search_result.confidence:.2f})")
-                return AnswerResult(
-                    question_id=qid,
-                    answer="HAYIR. Bu özellik/bilgi web sitesinde bulunamadı.",
-                    confidence=0.8,
-                    sources=["Web sitesi"],
-                    reasoning="Existence question - not found in web content",
-                    source_used="WEB (not found)"
+        # FALLBACK CHAIN: If primary fails, try others
+        if not search_result.chunks or search_result.confidence < 0.3:
+            log(f"\n⚠️ PRIMARY FAILED: {primary_source} (conf: {search_result.confidence:.2f})")
+            
+            # Try other sources in order
+            fallback_sources = []
+            if primary_source != "pdf":
+                fallback_sources.append("pdf")
+            if primary_source != "excel":
+                fallback_sources.append("excel")
+            if primary_source != "web":
+                fallback_sources.append("web")
+            
+            for fallback_source in fallback_sources:
+                log(f"\n🔄 FALLBACK: Trying {fallback_source.upper()}...")
+                
+                fallback_result, fallback_used = self._execute_search(
+                    question, routing_decision, fallback_source
                 )
-            
-            if search_result.confidence < WEB_CONFIDENCE_THRESHOLD:
-                should_fallback = True
-                fallback_reason = f"Web confidence too low ({search_result.confidence:.2f})"
-            elif not search_result.chunks:
-                should_fallback = True
-                fallback_reason = "Web returned no chunks"
-        
-        elif primary_source == "excel":
-            if search_result.confidence < EXCEL_CONFIDENCE_THRESHOLD:
-                should_fallback = True
-                fallback_reason = f"Excel confidence too low ({search_result.confidence:.2f})"
-            elif not search_result.chunks:
-                should_fallback = True
-                fallback_reason = "Excel returned no chunks"
-        
-        if should_fallback and primary_source != "pdf":
-            log(f"\n⚠️ FALLBACK: {fallback_reason}")
-            log(f"   🔄 Switching to PDF...")
-            
-            search_result = self.search_engine.search(
-                question, self.pdf_chunks, self.pdf_embeddings
-            )
-            source_used = "PDF (fallback)"
-            log(f"   ✅ PDF fallback: conf={search_result.confidence:.2f}")
+                
+                if fallback_result.chunks and fallback_result.confidence > search_result.confidence:
+                    log(f"   ✅ {fallback_source.upper()} better (conf: {fallback_result.confidence:.2f})")
+                    search_result = fallback_result
+                    source_used = f"{fallback_used} (fallback from {primary_source})"
+                    
+                    if search_result.confidence > 0.5:
+                        break
         
         if not search_result.chunks:
             return AnswerResult(qid, None, 0.0, [], "No data found", source_used)
         
-        context = self._build_context(search_result.chunks, question)
+        context = self._build_context(search_result.chunks)
         qtype = question_data.get("questionType", "text")
         
-        log(f"\n🤖 LLM generating answer...")
+        log(f"\n🤖 Generating answer...")
+        final_answer = self._generate_answer(question, question_data, context, qtype)
         
-        use_calculation_engine = (
-            primary_source == "excel" or 
-            routing_decision.is_numeric or 
-            qtype == "numeric"
-        )
-        
-        final_answer = self._generate_answer(
-            question, question_data, context, qtype, 
-            primary_source, use_calculation_engine
-        )
-        
-        is_valid, msg, adj_conf = self._validate(
-            question, final_answer, search_result.sources, search_result.confidence
-        )
+        is_valid, msg, adj_conf = self._validate(question, final_answer, search_result.sources, search_result.confidence)
         
         log(f"\n{'='*80}")
         log(f"📊 RESULT [{qid}]: {final_answer if is_valid else 'NO ANSWER'}")
@@ -1578,316 +1440,92 @@ class AgenticPipeline:
             source_used=source_used
         )
     
-    def _execute_primary_search(self, question: str, routing_decision: RoutingDecision, 
-                               primary_source: str) -> Tuple[SearchResult, str]:
+    def _execute_search(self, question: str, routing_decision: RoutingDecision, 
+                       source: str) -> Tuple[SearchResult, str]:
         
-        if primary_source == "excel":
-            log(f"\n📊 Searching EXCEL...")
+        if source == "excel":
             search_result = self.search_engine.search(
                 question, self.excel_chunks, self.excel_embeddings
             )
-            source_used = "EXCEL"
+            return search_result, "EXCEL"
         
-        elif primary_source == "web":
-            log(f"\n🌐 Activating MULTI-URL WEB AGENT...")
+        elif source == "web":
             search_result = self.multi_web_agent.search(
-                question, 
-                routing_decision.keywords,
-                routing_decision.suggested_url
+                question, routing_decision.keywords, routing_decision.suggested_url
             )
-            source_used = "WEB (Multi-URL)"
+            return search_result, "WEB"
         
-        else:
-            log(f"\n📄 Searching PDF...")
+        else:  # pdf
             search_result = self.search_engine.search(
                 question, self.pdf_chunks, self.pdf_embeddings
             )
-            source_used = "PDF"
-        
-        return search_result, source_used
+            return search_result, "PDF"
     
-    def _build_context(self, chunks: List[Dict], question: str = "") -> str:
-        # Year-based filtering
-        if question:
-            chunks = self._filter_chunks_by_years(chunks, question)
-        
+    def _build_context(self, chunks: List[Dict]) -> str:
         context_parts = []
         for c in chunks[:8]:
             text = clean_text(c["text"])
             source_type = c.get("source_type", "DOC").upper()
-            
-            year_matches = c.get("year_matches", 0)
-            if year_matches > 0:
-                context_parts.append(f"[{source_type} - {year_matches} relevant years] {text}")
-            else:
-                context_parts.append(f"[{source_type}] {text}")
+            context_parts.append(f"[{source_type}] {text}")
         
         return "\n---\n".join(context_parts)
     
-    def _filter_chunks_by_years(self, chunks: List[Dict], question: str) -> List[Dict]:
-        """Filter chunks by years mentioned in question"""
-        years_in_question = re.findall(r'\b(201[9]|202[0-9]|2030)\b', question)
+    def _generate_answer(self, question: str, question_data: Dict, 
+                        context: str, qtype: str) -> str:
         
-        if not years_in_question or len(years_in_question) < 2:
-            return chunks
-        
-        log(f"   🔍 Filtering chunks for years: {years_in_question}")
-        
-        scored_chunks = []
-        for chunk in chunks:
-            text = chunk.get("text", "")
-            
-            year_matches = sum(1 for year in years_in_question if year in text)
-            
-            boost_score = chunk.get("rerank_score", chunk.get("cosine_score", 0))
-            
-            if year_matches == len(years_in_question):
-                boost_score *= 1.5
-            elif year_matches > 0:
-                boost_score *= 1.2
-            
-            scored_chunks.append({
-                **chunk,
-                "year_boost_score": boost_score,
-                "year_matches": year_matches
-            })
-        
-        scored_chunks.sort(key=lambda x: x["year_boost_score"], reverse=True)
-        
-        log(f"   ✅ Top chunk after year filtering: {scored_chunks[0].get('year_matches')} year matches")
-        
-        return scored_chunks
-    
-    def _generate_answer(self, question: str, question_data: Dict, context: str, 
-                        qtype: str, source_type: str, use_calculation_engine: bool) -> str:
-        
-        question_lower = question.lower()
-        is_existence_question = any(phrase in question_lower for phrase in 
-                                   ['var mı', 'var mi', 'mevcut mu', 'bulunuyor mu', 
-                                    'sunuluyor mu', 'yapılabiliyor mu', 'mümkün mü'])
-        
-        if is_existence_question and source_type == "web":
-            prompt = self._build_existence_prompt(question, context)
-        elif use_calculation_engine:
-            prompt = self._build_excel_calculation_prompt(question, context)
-        elif qtype == "multiChoice":
+        # Source-agnostic prompts
+        if qtype == "multiChoice":
             prompt = self._build_multichoice_prompt(question, question_data.get("answers", []), context)
         elif qtype == "singleChoice":
             prompt = self._build_singlechoice_prompt(question, question_data.get("answers", []), context)
         else:
-            if source_type == "web":
-                prompt = self._build_web_prompt(question, context)
-            else:
-                prompt = self._build_pdf_analyst_prompt(question, context)
+            prompt = self._build_universal_prompt(question, context)
         
-        answer = call_llm(prompt, max_tokens=1200)
+        answer = call_llm(prompt, max_tokens=2000)
         
         if "Calculation failed" in answer:
-            log(f"   ⚠ LLM calculation failed")
             return "Information not available"
         
         return self._postprocess_answer(answer, qtype)
     
-    def _build_existence_prompt(self, question: str, context: str) -> str:
-        return f"""You are analyzing website information to answer an existence question.
+    def _build_universal_prompt(self, question: str, context: str) -> str:
+        """Universal prompt for ANY question type from ANY source"""
+        return f"""You are an EXPERT ANALYST answering questions based on provided context.
 
 **QUESTION:** {question}
 
-**WEBSITE CONTENT:**
-{context}
-
-**YOUR TASK:**
-
-1. **Search the content** for information related to the question
-2. **Determine if the feature/service EXISTS**
-3. **Provide a clear YES/NO answer** with brief explanation
-
-**RESPONSE FORMAT:**
-
-If the feature EXISTS in the content:
-→ "EVET. [Brief description of what was found]"
-
-If the feature DOES NOT EXIST or is NOT MENTIONED:
-→ "HAYIR. [Brief explanation that it's not available/mentioned]"
-
-**EXAMPLES:**
-
-Question: "İnternet sitesinde başka banka kredi kartı ödeme var mı?"
-Content: "...Akbank internet şubesinden kredi kartı ödemesi yapabilirsiniz..."
-Answer: "HAYIR. Sadece Akbank kredi kartı ödemesi mümkün, başka banka kredi kartı ödemesi hakkında bilgi bulunmuyor."
-
-Question: "Mobil uygulama var mı?"
-Content: "...Akbank Mobil uygulamasını indirerek işlem yapabilirsiniz..."
-Answer: "EVET. Akbank'ın mobil uygulaması mevcut."
-
-**IMPORTANT:**
-- Be DEFINITIVE (Evet or Hayır)
-- Base answer ONLY on the provided content
-- If not mentioned, assume it doesn't exist
-- Keep answer concise (1-2 sentences)
-
-**NOW ANSWER:**"""
-    
-    def _build_excel_calculation_prompt(self, question: str, context: str) -> str:
-        # Extract years from question
-        years_in_question = re.findall(r'\b(201[9]|202[0-9]|2030)\b', question)
-        
-        year_instruction = ""
-        if len(years_in_question) >= 2:
-            year_instruction = f"""
-⚠️ **CRITICAL: The question asks specifically about years {years_in_question[0]} and {years_in_question[1]}**
-- You MUST use ONLY these two years: {years_in_question[0]} and {years_in_question[1]}
-- IGNORE all other years in the data
-- Double-check you're using the correct years before calculating
-"""
-        
-        return f"""You are an EXPERT DATA ANALYST performing PRECISE CALCULATIONS on Excel data.
-
-**QUESTION:** {question}
-
-{year_instruction}
-
-**EXCEL DATA:**
-{context}
-
-**📊 DATA FORMAT EXPLANATION:**
-The data is in this format:
-```
-[EXCEL: filename.xlsx - SheetName]
-Metric: Metric Name | 2021: value | 2022: value | 2023: value | 2024: value
-```
-
-**🎯 YOUR TASK - FOLLOW THESE STEPS EXACTLY:**
-
-**STEP 1: IDENTIFY THE EXACT YEARS ASKED**
-Read the question carefully. Which TWO years is it asking about?
-→ Write them down: Year 1 = ____, Year 2 = ____
-
-**STEP 2: FIND THE METRIC**
-Locate the exact metric mentioned in the question (e.g., "Kapsam 1", "Scope 1").
-
-**STEP 3: EXTRACT VALUES FOR THOSE SPECIFIC YEARS ONLY**
-From the data, find the values for:
-- The FIRST year mentioned in the question
-- The SECOND year mentioned in the question
-
-⚠️ **DO NOT use values from other years, even if they appear in the data**
-
-**STEP 4: VERIFY YOUR EXTRACTION**
-Before calculating, write:
-"VERIFICATION:
-- Question asks about: [Year1] and [Year2]
-- [Metric] in [Year1]: [value1]
-- [Metric] in [Year2]: [value2]"
-
-**STEP 5: CALCULATE**
-
-For CHANGE RATE:
-```
-Formula: ((New Value - Old Value) / Old Value) × 100
-
-Where:
-- Old Value = value from the EARLIER year
-- New Value = value from the LATER year
-```
-
-**STEP 6: FORMAT YOUR ANSWER**
-```
-VERIFICATION:
-Question asks about: [year1] and [year2]
-[Metric] in [year1]: [value1]
-[Metric] in [year2]: [value2]
-
-CALCULATION:
-Old ([earlier year]): [value]
-New ([later year]): [value]
-Formula: (([new] - [old]) / [old]) × 100 = X%
-
-RESULT: X%
-```
-
-**🚫 CRITICAL RULES:**
-1. **USE ONLY THE YEARS MENTIONED IN THE QUESTION** - this is the most important rule
-2. Read the question 3 times to make sure you have the right years
-3. Verify your year selection before calculating
-4. Never make up numbers
-5. If you can't find data for the specific years asked, say "Data not available for [year]"
-
-**EXAMPLE:**
-
-Question: "What is the change rate between 2022 and 2023?"
-
-Data:
-```
-Metric: Scope 1 | 2021: 10,000 | 2022: 15,249.00 | 2023: 11,932.00 | 2024: 9,000
-```
-
-✅ CORRECT Answer:
-```
-VERIFICATION:
-Question asks about: 2022 and 2023
-Scope 1 in 2022: 15,249.00
-Scope 1 in 2023: 11,932.00
-
-CALCULATION:
-Old (2022): 15,249.00
-New (2023): 11,932.00
-Formula: ((11,932 - 15,249) / 15,249) × 100 = -21.76%
-
-RESULT: -21.76%
-```
-
-❌ WRONG (using wrong years):
-Using 2021 and 2022 values instead of 2022 and 2023
-
-**NOW ANSWER THE QUESTION - REMEMBER TO USE THE CORRECT YEARS:**"""
-    
-    def _build_pdf_analyst_prompt(self, question: str, context: str) -> str:
-        return f"""You are a CORPORATE ANALYST. Your role is to extract information from documents and explain its SIGNIFICANCE.
-
-**QUESTION:** {question}
-
-**CONTEXT (PDF Documents):**
+**CONTEXT:**
 {context}
 
 **INSTRUCTIONS:**
 
-1. **EXTRACT:** Find the relevant information from the documents
-2. **SUMMARIZE:** Condense the key points (2-3 sentences max)
-3. **EXPLAIN:** Clarify the *significance* or *implications* of this information
+1. **READ** the question carefully
+2. **FIND** relevant information in the context
+3. **ANSWER** directly and concisely (2-3 sentences max)
 
-**RULES:**
-- Do NOT just copy text verbatim
-- Do NOT list raw facts without context
-- DO provide insight and interpretation
-- DO explain "why this matters" or "what this means"
+**IMPORTANT RULES:**
 
-**FORMAT:**
-[Direct answer in 2-3 sentences, including brief interpretation]
+- If question asks for a NUMBER or CALCULATION:
+  * Extract exact values from context
+  * Show your calculation if needed
+  * Give precise numeric answer
 
-**EXAMPLE:**
+- If question asks "var mı?" (exists?):
+  * Answer "EVET" or "HAYIR"
+  * Briefly explain what you found/didn't find
 
-Question: "Who is the CEO?"
-Bad: "John Doe is the CEO."
-Good: "John Doe serves as CEO, bringing 20 years of industry experience. Under his leadership, the company has focused on sustainability initiatives."
+- If question asks for DESCRIPTION:
+  * Summarize key points from context
+  * Be concise but complete
+
+- If context doesn't have the answer:
+  * Say "Information not available"
 
 **NOW ANSWER:**"""
     
-    def _build_web_prompt(self, question: str, context: str) -> str:
-        return f"""You are a NEWS REPORTER providing current information.
-
-QUESTION: {question}
-
-CONTEXT (Web):
-{context}
-
-Provide up-to-date information concisely (2-3 sentences).
-
-ANSWER:"""
-    
     def _build_multichoice_prompt(self, question: str, answers: List[Dict], context: str) -> str:
         options = "\n".join([f"{a.get('answerId')}) {a.get('answerDescription')}" for a in answers])
-        return f"""MULTI-CHOICE question. Multiple answers may be correct.
+        return f"""Multi-choice question. Multiple answers may be correct.
 
 QUESTION: {question}
 
@@ -1897,13 +1535,13 @@ OPTIONS:
 CONTEXT:
 {context}
 
-Check each option. Return correct ones (e.g., "A, C").
+Return correct options (e.g., "A, C").
 
 ANSWER:"""
     
     def _build_singlechoice_prompt(self, question: str, answers: List[Dict], context: str) -> str:
         choices = "\n".join([f"{a.get('answerId')}) {a.get('answerDescription')}" for a in answers])
-        return f"""SINGLE-CHOICE question.
+        return f"""Single-choice question.
 
 QUESTION: {question}
 
@@ -1922,23 +1560,6 @@ ANSWER:"""
             return "Information not found"
         
         answer = answer.strip()
-        
-        if "FINAL ANSWER:" in answer:
-            final_match = re.search(r'FINAL ANSWER:\s*(.+?)(?:\n|$)', answer, re.IGNORECASE)
-            if final_match:
-                answer = final_match.group(1).strip()
-        
-        if "INTERPRETATION:" in answer:
-            parts = answer.split("INTERPRETATION:")
-            if len(parts) == 2:
-                final = parts[0].strip()
-                interpretation = parts[1].strip()
-                
-                if "FINAL ANSWER:" in final:
-                    result_match = re.search(r'FINAL ANSWER:\s*(.+)', final)
-                    if result_match:
-                        result = result_match.group(1).strip()
-                        return f"{result} ({interpretation})"
         
         if qtype == "multiChoice":
             answer = re.sub(r'^(ANSWER:|CEVAP:)\s*', '', answer, flags=re.IGNORECASE)
@@ -1961,15 +1582,13 @@ ANSWER:"""
             return False, "No answer", 0.0
         
         failure_patterns = [
-            "not found", "bulunamadı", "bilgi yok", "no information",
-            "cannot find", "unable to locate", "mevcut değil",
-            "information not available", "calculation failed"
+            "not found", "bulunamadı", "not available", "calculation failed"
         ]
         
         answer_lower = str(answer).lower()
         if any(pattern in answer_lower for pattern in failure_patterns):
             if len(answer) < 50:
-                return False, "Information not found", 0.0
+                return False, "Info not found", 0.0
             issues.append("Uncertain")
             adjusted_conf *= 0.7
         
@@ -2000,16 +1619,13 @@ class GreendeksAPI:
     
     def process_documents(self, pdf_bytes, pdf_name, excel_bytes, excel_name, 
                          web_urls: List[str], progress_callback=None):
-        log("\n🚀 GREENDEKS MULTI-URL RAG")
-        log("   ✅ Multi-URL web scraping")
-        log("   ✅ Intelligent URL routing")
-        log("   ✅ Advanced calculation engine")
+        log("\n🚀 GREENDEKS - FULLY ADAPTIVE RAG")
+        log("   ✅ Zero assumptions")
+        log("   ✅ Content-based routing")
+        log("   ✅ Web fallback enabled")
         log("="*80)
         
         self.web_urls = web_urls if isinstance(web_urls, list) else [web_urls]
-        log(f"\n🌐 Registered {len(self.web_urls)} web URLs:")
-        for i, url in enumerate(self.web_urls, 1):
-            log(f"   {i}. {url}")
         
         if progress_callback: progress_callback(5, "Extracting PDF")
         self.pdf_chunks = extract_pdf_chunks(pdf_bytes, pdf_name)
@@ -2017,9 +1633,7 @@ class GreendeksAPI:
         if progress_callback: progress_callback(30, "Extracting Excel")
         self.excel_chunks = extract_excel_chunks(excel_bytes, excel_name)
         
-        log(f"\n📦 Extraction Complete:")
-        log(f"   📄 PDF: {len(self.pdf_chunks)} chunks")
-        log(f"   📊 Excel: {len(self.excel_chunks)} chunks")
+        log(f"\n📦 Extraction: PDF={len(self.pdf_chunks)}, Excel={len(self.excel_chunks)}")
         
         if progress_callback: progress_callback(45, "Embedding PDF")
         self.pdf_embeddings = get_embeddings_batch_parallel([c.text for c in self.pdf_chunks])
@@ -2071,8 +1685,6 @@ class GreendeksAPI:
                 
             except Exception as e:
                 log(f"❌ [{q.get('questionId')}] Error: {e}")
-                import traceback
-                log(traceback.format_exc())
                 results.append({
                     "questionId": q.get("questionId"),
                     "status": "error",
