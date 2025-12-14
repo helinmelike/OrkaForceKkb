@@ -1,0 +1,14 @@
+flask
+flask-cors
+pandas
+numpy
+qdrant-client
+requests
+python-dotenv
+beautifulsoup4
+pdfplumber
+pymupdf
+openpyxl
+sentence-transformers
+crawl4ai
+lxml

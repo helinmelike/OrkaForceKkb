@@ -1307,41 +1307,41 @@ class SemanticRouter:
         # LLM routing
         url_info = "\n".join([f"  - {url}" for url in self.url_list])
         
-        prompt = f"""You are a RAG routing expert. Analyze the question and select the best data source.
+        prompt = f"""Sen bir RAG yönlendirme uzmanısın. Soruyu analiz et ve en iyi veri kaynağını seç.
 
-**DATA SOURCES:**
-- **EXCEL**: Numerical metrics, KPIs, rates, totals, statistics (emissions, energy, water, employee data, yearly numbers)
-- **PDF**: Strategic documents (vision, mission, policies, CEO message, board members, textual information)
-- **WEB**: Current information (campaigns, news, products, services, latest updates, website features)
+**VERİ KAYNAKLARI:**
+- **EXCEL**: Sayısal metrikler, KPI'lar, oranlar, toplamlar, istatistikler (emisyonlar, enerji, su, çalışan verileri, yıllık rakamlar)
+- **PDF**: Stratejik belgeler (vizyon, misyon, politikalar, CEO mesajı, yönetim kurulu, metin tabanlı bilgiler)
+- **WEB**: Güncel bilgiler (kampanyalar, haberler, ürünler, hizmetler, son güncellemeler, web sitesi özellikleri)
 
-**AVAILABLE WEB URLs:**
+**MEVCUT WEB URL'LERİ:**
 {url_info}
 
-**QUESTION:** {question}
-**QUESTION TYPE:** {qtype}
+**SORU:** {question}
+**SORU TİPİ:** {qtype}
 
-**ROUTING RULES:**
-1. If question asks "how much", "how many", "rate", "total", "percentage", "change", or contains numbers → **EXCEL**
-2. If question asks "current", "latest", "campaign", "news", "today", "ürün", "kampanya", "internet sitesinde" → **WEB**
-3. If question asks "vision", "policy", "strategy", "who is", "board" → **PDF**
-4. If question type is "numeric" → **EXCEL**
-5. If question asks "var mı?" (exists?) about website features → **WEB**
+**YÖNLENDİRME KURALLARI:**
+1. Soru "ne kadar", "kaç", "oran", "toplam", "yüzde", "değişim" soruyorsa veya sayı içeriyorsa → **EXCEL**
+2. Soru "güncel", "son", "kampanya", "haber", "bugün", "ürün", "internet sitesinde" soruyorsa → **WEB**
+3. Soru "vizyon", "politika", "strateji", "kimdir", "yönetim kurulu" soruyorsa → **PDF**
+4. Soru tipi "numeric" ise → **EXCEL**
+5. Soru web sitesi özellikleri hakkında "var mı?" diye soruyorsa → **WEB**
 
-**URL SELECTION (if WEB is chosen):**
-- If question mentions specific topic (campaign/ürün/haber), select the most relevant URL
-- Keywords like "kampanya" → look for URL containing "kampanya"
-- Keywords like "ürün" → look for URL containing "urun" or "product"
-- If no specific match, suggest the main/homepage URL
+**URL SEÇİMİ (Eğer WEB seçilirse):**
+- Soru belirli bir konudan (kampanya/ürün/haber) bahsediyorsa, en alakalı URL'yi seç
+- "Kampanya" gibi anahtar kelimeler → "kampanya" içeren URL'ye bak
+- "Ürün" gibi anahtar kelimeler → "urun" veya "product" içeren URL'ye bak
+- Belirli bir eşleşme yoksa, ana/giriş sayfası URL'sini öner
 
-**RETURN ONLY JSON (no explanation, no markdown):**
+**SADECE JSON DÖNDÜR (açıklama yok, markdown yok):**
 {{
   "target_source": "excel" | "pdf" | "web",
   "confidence": 0.85,
-  "reasoning": "Brief reason",
-  "keywords": ["keyword1", "keyword2"],
+  "reasoning": "Kısa neden",
+  "keywords": ["kelime1", "kelime2"],
   "is_numeric": true/false,
   "is_temporal": true/false,
-  "suggested_url": "https://..." (only if target_source is "web", otherwise null)
+  "suggested_url": "https://..." (sadece target_source "web" ise, aksi halde null)
 }}"""
         
         try:
@@ -1370,10 +1370,10 @@ class SemanticRouter:
                 suggested_url=parsed.get("suggested_url")
             )
             
-            log(f"   ✅ Route: {decision.target_source.upper()} (conf: {decision.confidence:.2f})")
-            log(f"   📌 Keywords: {decision.keywords}")
+            log(f"   ✅ Rota: {decision.target_source.upper()} (güven: {decision.confidence:.2f})")
+            log(f"   📌 Anahtar Kelimeler: {decision.keywords}")
             if decision.suggested_url:
-                log(f"   🎯 Suggested URL: {decision.suggested_url}")
+                log(f"   🎯 Önerilen URL: {decision.suggested_url}")
             
             return decision
         
@@ -1512,8 +1512,8 @@ class AgenticPipeline:
                     answer="HAYIR. Bu özellik/bilgi web sitesinde bulunamadı.",
                     confidence=0.8,
                     sources=["Web sitesi"],
-                    reasoning="Existence question - not found in web content",
-                    source_used="WEB (not found)"
+                    reasoning="Varlık sorusu - web içeriğinde bulunamadı",
+                    source_used="WEB (bulunamadı)"
                 )
             
             if search_result.confidence < WEB_CONFIDENCE_THRESHOLD:
@@ -1684,49 +1684,49 @@ class AgenticPipeline:
         
         if "Calculation failed" in answer:
             log(f"   ⚠ LLM calculation failed")
-            return "Information not available"
+            return "Bilgi mevcut değil"
         
         return self._postprocess_answer(answer, qtype)
     
     def _build_existence_prompt(self, question: str, context: str) -> str:
-        return f"""You are analyzing website information to answer an existence question.
+        return f"""Bir varlık/yokluk sorusunu cevaplamak için web sitesi bilgilerini analiz ediyorsun.
 
-**QUESTION:** {question}
+**SORU:** {question}
 
-**WEBSITE CONTENT:**
+**WEB SİTESİ İÇERİĞİ:**
 {context}
 
-**YOUR TASK:**
+**GÖREVİN:**
 
-1. **Search the content** for information related to the question
-2. **Determine if the feature/service EXISTS**
-3. **Provide a clear YES/NO answer** with brief explanation
+1. **İçeriği ara** ve soruyla ilgili bilgiyi bul
+2. **Özelliğin/hizmetin MEVCUT OLUP OLMADIĞINI** belirle
+3. Kısa bir açıklama ile **net bir EVET/HAYIR cevabı ver**
 
-**RESPONSE FORMAT:**
+**CEVAP FORMATI:**
 
-If the feature EXISTS in the content:
-→ "EVET. [Brief description of what was found]"
+Eğer özellik içerikte VARSA:
+→ "EVET. [Bulunanın kısa tarifi]"
 
-If the feature DOES NOT EXIST or is NOT MENTIONED:
-→ "HAYIR. [Brief explanation that it's not available/mentioned]"
+Eğer özellik YOKSA veya BAHSEDİLMİYORSA:
+→ "HAYIR. [Mevcut olmadığına veya bahsedilmediğine dair kısa açıklama]"
 
-**EXAMPLES:**
+**ÖRNEKLER:**
 
-Question: "İnternet sitesinde başka banka kredi kartı ödeme var mı?"
-Content: "...Akbank internet şubesinden kredi kartı ödemesi yapabilirsiniz..."
-Answer: "HAYIR. Sadece Akbank kredi kartı ödemesi mümkün, başka banka kredi kartı ödemesi hakkında bilgi bulunmuyor."
+Soru: "İnternet sitesinde başka banka kredi kartı ödeme var mı?"
+İçerik: "...Akbank internet şubesinden kredi kartı ödemesi yapabilirsiniz..."
+Cevap: "HAYIR. Sadece Akbank kredi kartı ödemesi mümkün, başka banka kredi kartı ödemesi hakkında bilgi bulunmuyor."
 
-Question: "Mobil uygulama var mı?"
-Content: "...Akbank Mobil uygulamasını indirerek işlem yapabilirsiniz..."
-Answer: "EVET. Akbank'ın mobil uygulaması mevcut."
+Soru: "Mobil uygulama var mı?"
+İçerik: "...Akbank Mobil uygulamasını indirerek işlem yapabilirsiniz..."
+Cevap: "EVET. Akbank'ın mobil uygulaması mevcut."
 
-**IMPORTANT:**
-- Be DEFINITIVE (Evet or Hayır)
-- Base answer ONLY on the provided content
-- If not mentioned, assume it doesn't exist
-- Keep answer concise (1-2 sentences)
+**ÖNEMLİ:**
+- KESİN ol (Evet veya Hayır)
+- Cevabı SADECE sağlanan içeriğe dayandır
+- Eğer bahsedilmiyorsa, mevcut olmadığını varsay
+- Cevabı kısa tut (1-2 cümle)
 
-**NOW ANSWER:**"""
+**ŞİMDİ CEVAPLA:**"""
     
     def _build_excel_calculation_prompt(self, question: str, context: str) -> str:
         # Extract years from question
@@ -1735,191 +1735,168 @@ Answer: "EVET. Akbank'ın mobil uygulaması mevcut."
         year_instruction = ""
         if len(years_in_question) >= 2:
             year_instruction = f"""
-⚠️ **CRITICAL: The question asks specifically about years {years_in_question[0]} and {years_in_question[1]}**
-- You MUST use ONLY these two years: {years_in_question[0]} and {years_in_question[1]}
-- IGNORE all other years in the data
-- Double-check you're using the correct years before calculating
+⚠️ **KRİTİK: Soru özellikle {years_in_question[0]} ve {years_in_question[1]} yılları hakkında**
+- SADECE bu iki yılı kullan: {years_in_question[0]} ve {years_in_question[1]}
+- Verilerdeki diğer tüm yılları GÖRMEZDEN GEL
+- Hesaplamadan önce doğru yılları kullandığını iki kez kontrol et
 """
         
-        return f"""You are an EXPERT DATA ANALYST performing PRECISE CALCULATIONS on Excel data.
+        return f"""Sen Excel verileri üzerinde HASSAS HESAPLAMALAR yapan bir UZMAN VERİ ANALİSTİSİN.
 
-**QUESTION:** {question}
+**SORU:** {question}
 
 {year_instruction}
 
-**EXCEL DATA:**
+**EXCEL VERİSİ:**
 {context}
 
-**📊 DATA FORMAT EXPLANATION:**
-The data is in this format:
+**📊 VERİ FORMATI AÇIKLAMASI:**
+Veri şu formattadır:
 ```
-[EXCEL: filename.xlsx - SheetName]
-Metric: Metric Name | 2021: value | 2022: value | 2023: value | 2024: value
-```
-
-**🎯 YOUR TASK - FOLLOW THESE STEPS EXACTLY:**
-
-**STEP 1: IDENTIFY THE EXACT YEARS ASKED**
-Read the question carefully. Which TWO years is it asking about?
-→ Write them down: Year 1 = ____, Year 2 = ____
-
-**STEP 2: FIND THE METRIC**
-Locate the exact metric mentioned in the question (e.g., "Kapsam 1", "Scope 1").
-
-**STEP 3: EXTRACT VALUES FOR THOSE SPECIFIC YEARS ONLY**
-From the data, find the values for:
-- The FIRST year mentioned in the question
-- The SECOND year mentioned in the question
-
-⚠️ **DO NOT use values from other years, even if they appear in the data**
-
-**STEP 4: VERIFY YOUR EXTRACTION**
-Before calculating, write:
-"VERIFICATION:
-- Question asks about: [Year1] and [Year2]
-- [Metric] in [Year1]: [value1]
-- [Metric] in [Year2]: [value2]"
-
-**STEP 5: CALCULATE**
-
-For CHANGE RATE:
-```
-Formula: ((New Value - Old Value) / Old Value) × 100
-
-Where:
-- Old Value = value from the EARLIER year
-- New Value = value from the LATER year
+[EXCEL: dosya_adi.xlsx - SayfaAdi]
+Metrik: Metrik Adı | 2021: değer | 2022: değer | 2023: değer | 2024: değer
 ```
 
-**STEP 6: FORMAT YOUR ANSWER**
+**🎯 GÖREVİN - BU ADIMLARI TAM OLARAK İZLE:**
+
+**1. ADIM: SORULAN YILLARI BELİRLE**
+Soruyu dikkatlice oku. Hangi İKİ yıl soruluyor?
+→ Yaz: Yıl 1 = ____, Yıl 2 = ____
+
+**2. ADIM: METRİĞİ BUL**
+Soru içinde geçen tam metriği bul (örneğin, "Kapsam 1", "Yenilenebilir Enerji").
+
+**3. ADIM: SADECE O YILLAR İÇİN DEĞERLERİ ÇIKAR**
+Veriden şunları bul:
+- Soruda geçen İLK yıl
+- Soruda geçen İKİNCİ yıl
+
+⚠️ **Veride görünse bile diğer yıllara ait değerleri KULLANMA**
+
+**4. ADIM: ÇIKARIMINI DOĞRULA**
+Hesaplamadan önce şunu yaz:
+"DOĞRULAMA:
+- Soru şu yılları soruyor: [Yıl1] ve [Yıl2]
+- [Yıl1] için [Metrik]: [değer1]
+- [Yıl2] için [Metrik]: [değer2]"
+
+**5. ADIM: HESAPLA**
+
+DEĞİŞİM ORANI için:
 ```
-VERIFICATION:
-Question asks about: [year1] and [year2]
-[Metric] in [year1]: [value1]
-[Metric] in [year2]: [value2]
+Formül: ((Yeni Değer - Eski Değer) / Eski Değer) × 100
 
-CALCULATION:
-Old ([earlier year]): [value]
-New ([later year]): [value]
-Formula: (([new] - [old]) / [old]) × 100 = X%
-
-RESULT: X%
-```
-
-**🚫 CRITICAL RULES:**
-1. **USE ONLY THE YEARS MENTIONED IN THE QUESTION** - this is the most important rule
-2. Read the question 3 times to make sure you have the right years
-3. Verify your year selection before calculating
-4. Never make up numbers
-5. If you can't find data for the specific years asked, say "Data not available for [year]"
-
-**EXAMPLE:**
-
-Question: "What is the change rate between 2022 and 2023?"
-
-Data:
-```
-Metric: Scope 1 | 2021: 10,000 | 2022: 15,249.00 | 2023: 11,932.00 | 2024: 9,000
-```
-
-✅ CORRECT Answer:
-```
-VERIFICATION:
-Question asks about: 2022 and 2023
-Scope 1 in 2022: 15,249.00
-Scope 1 in 2023: 11,932.00
-
-CALCULATION:
-Old (2022): 15,249.00
-New (2023): 11,932.00
-Formula: ((11,932 - 15,249) / 15,249) × 100 = -21.76%
-
-RESULT: -21.76%
+Burada:
+- Eski Değer = ERKEN olan yılın değeri
+- Yeni Değer = GEÇ olan yılın değeri
 ```
 
-❌ WRONG (using wrong years):
-Using 2021 and 2022 values instead of 2022 and 2023
+**6. ADIM: CEVABINI FORMATLA**
+```
+DOĞRULAMA:
+Soru şu yılları soruyor: [yıl1] ve [yıl2]
+[yıl1] için [Metrik]: [değer1]
+[yıl2] için [Metrik]: [değer2]
 
-**NOW ANSWER THE QUESTION - REMEMBER TO USE THE CORRECT YEARS:**"""
+HESAPLAMA:
+Eski ([erken yıl]): [değer]
+Yeni ([geç yıl]): [değer]
+Formül: (([yeni] - [eski]) / [eski]) × 100 = X%
+
+SONUÇ: %X
+```
+
+**🚫 KRİTİK KURALLAR:**
+1. **SADECE SORUDA BAHSEDİLEN YILLARI KULLAN** - bu en önemli kuraldır
+2. Doğru yılları aldığından emin olmak için soruyu 3 kez oku
+3. Hesaplamadan önce yıl seçimini doğrula
+4. Asla sayı uydurma
+5. Sorulan belirli yıllar için veri bulamazsan, "Bu yıl için veri bulunamadı" de
+
+**ŞİMDİ SORUYU CEVAPLA - DOĞRU YILLARI KULLANMAYI UNUTMA:**"""
     
     def _build_pdf_analyst_prompt(self, question: str, context: str) -> str:
-        return f"""You are a CORPORATE ANALYST. Your role is to extract information from documents and explain its SIGNIFICANCE.
+        return f"""Sen bir KURUMSAL ANALİSTSİN. Rolün dokümanlardan bilgi çıkarmak ve bunun ÖNEMİNİ açıklamaktır.
 
-**QUESTION:** {question}
+**SORU:** {question}
 
-**CONTEXT (PDF Documents):**
+**BAĞLAM (PDF Dokümanları):**
 {context}
 
-**INSTRUCTIONS:**
+**TALİMATLAR:**
 
-1. **EXTRACT:** Find the relevant information from the documents
-2. **SUMMARIZE:** Condense the key points (2-3 sentences max)
-3. **EXPLAIN:** Clarify the *significance* or *implications* of this information
+1. **ÇIKAR:** Dokümanlardan ilgili bilgiyi bul
+2. **ÖZETLE:** Ana noktaları özetle (maksimum 2-3 cümle)
+3. **AÇIKLA:** Bu bilginin *önemini* veya *sonuçlarını* netleştir
 
-**RULES:**
-- Do NOT just copy text verbatim
-- Do NOT list raw facts without context
-- DO provide insight and interpretation
-- DO explain "why this matters" or "what this means"
+**KURALLAR:**
+- Metni olduğu gibi kopyalama
+- Bağlam olmadan ham gerçekleri listeleme
+- İçgörü ve yorum EKLE
+- "Bunun neden önemli olduğunu" veya "bunun ne anlama geldiğini" AÇIKLA
+- Cevabı Türkçe ver.
 
 **FORMAT:**
-[Direct answer in 2-3 sentences, including brief interpretation]
+[2-3 cümlede doğrudan cevap, kısa yorum dahil]
 
-**EXAMPLE:**
+**ÖRNEK:**
 
-Question: "Who is the CEO?"
-Bad: "John Doe is the CEO."
-Good: "John Doe serves as CEO, bringing 20 years of industry experience. Under his leadership, the company has focused on sustainability initiatives."
+Soru: "CEO kimdir?"
+Kötü: "CEO Ahmet Yılmaz'dır."
+İyi: "Ahmet Yılmaz, 20 yıllık sektör deneyimiyle CEO olarak görev yapmaktadır. Liderliğinde şirket sürdürülebilirlik girişimlerine odaklanmıştır."
 
-**NOW ANSWER:**"""
+**ŞİMDİ CEVAPLA:**"""
     
     def _build_web_prompt(self, question: str, context: str) -> str:
-        return f"""You are a NEWS REPORTER providing current information.
+        return f"""Sen güncel bilgiler sağlayan bir HABER MUHABİRİSİN.
 
-QUESTION: {question}
+SORU: {question}
 
-CONTEXT (Web):
+BAĞLAM (Web):
 {context}
 
-Provide up-to-date information concisely (2-3 sentences).
+Güncel bilgiyi kısaca sağla (2-3 cümle).
+Cevabı Türkçe ver.
 
-ANSWER:"""
+CEVAP:"""
     
     def _build_multichoice_prompt(self, question: str, answers: List[Dict], context: str) -> str:
         options = "\n".join([f"{a.get('answerId')}) {a.get('answerDescription')}" for a in answers])
-        return f"""MULTI-CHOICE question. Multiple answers may be correct.
+        return f"""ÇOKTAN SEÇMELİ soru. Birden fazla cevap doğru olabilir.
 
-QUESTION: {question}
+SORU: {question}
 
-OPTIONS:
+SEÇENEKLER:
 {options}
 
-CONTEXT:
+BAĞLAM:
 {context}
 
-Check each option. Return correct ones (e.g., "A, C").
+Her seçeneği kontrol et. Doğru olanları döndür (örneğin, "A, C").
+Cevabı Türkçe ver.
 
-ANSWER:"""
+CEVAP:"""
     
     def _build_singlechoice_prompt(self, question: str, answers: List[Dict], context: str) -> str:
         choices = "\n".join([f"{a.get('answerId')}) {a.get('answerDescription')}" for a in answers])
-        return f"""SINGLE-CHOICE question.
+        return f"""TEK SEÇMELİ soru.
 
-QUESTION: {question}
+SORU: {question}
 
-CHOICES:
+SEÇENEKLER:
 {choices}
 
-CONTEXT:
+BAĞLAM:
 {context}
 
-Select the best match.
+En iyi eşleşmeyi seç.
+Cevabı Türkçe ver.
 
-ANSWER:"""
+CEVAP:"""
     
     def _postprocess_answer(self, answer: str, qtype: str) -> str:
         if not answer or len(answer.strip()) < 2:
-            return "Information not found"
+            return "Bilgi bulunamadı"
         
         answer = answer.strip()
         
