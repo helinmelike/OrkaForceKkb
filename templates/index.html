@@ -243,6 +243,25 @@
             transform: translateY(-2px);
         }
 
+        .view-btn {
+            width: 100%;
+            padding: 15px;
+            background: #667eea;
+            color: white;
+            border: none;
+            border-radius: 10px;
+            font-size: 1.1em;
+            font-weight: bold;
+            cursor: pointer;
+            transition: all 0.2s;
+            margin-top: 10px;
+        }
+
+        .view-btn:hover {
+            background: #5568d3;
+            transform: translateY(-2px);
+        }
+
         .alert {
             padding: 15px;
             border-radius: 10px;
@@ -267,6 +286,170 @@
 
         @keyframes spin {
             to { transform: rotate(360deg); }
+        }
+
+        .modal {
+            display: none;
+            position: fixed;
+            z-index: 1000;
+            left: 0;
+            top: 0;
+            width: 100%;
+            height: 100%;
+            background-color: rgba(0,0,0,0.7);
+            overflow: auto;
+        }
+
+        .modal-content {
+            background-color: white;
+            margin: 2% auto;
+            padding: 0;
+            width: 95%;
+            max-width: 1400px;
+            border-radius: 15px;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.3);
+            max-height: 90vh;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .modal-header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 20px 30px;
+            border-radius: 15px 15px 0 0;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .modal-header h2 {
+            margin: 0;
+            font-size: 1.8em;
+        }
+
+        .close {
+            color: white;
+            font-size: 35px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: all 0.2s;
+            line-height: 1;
+        }
+
+        .close:hover {
+            transform: scale(1.2);
+        }
+
+        .modal-body {
+            padding: 30px;
+            overflow-y: auto;
+            flex: 1;
+        }
+
+        .results-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 20px;
+        }
+
+        .results-table th {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 15px;
+            text-align: left;
+            font-weight: 600;
+            position: sticky;
+            top: 0;
+            z-index: 10;
+        }
+
+        .results-table td {
+            padding: 15px;
+            border-bottom: 1px solid #e0e0e0;
+            vertical-align: top;
+        }
+
+        .results-table tr:hover {
+            background-color: #f8f9ff;
+        }
+
+        .verification-text {
+            background: #fff5f5;
+            padding: 10px;
+            border-radius: 8px;
+            border-left: 4px solid #fc8181;
+            margin-top: 10px;
+            font-size: 0.9em;
+            color: #666;
+            white-space: pre-wrap;
+        }
+
+        .answer-text {
+            font-weight: 500;
+            color: #333;
+        }
+
+        .confidence-badge {
+            display: inline-block;
+            padding: 4px 12px;
+            border-radius: 12px;
+            font-size: 0.85em;
+            font-weight: bold;
+        }
+
+        .confidence-high {
+            background: #c6f6d5;
+            color: #22543d;
+        }
+
+        .confidence-medium {
+            background: #fef3c7;
+            color: #78350f;
+        }
+
+        .confidence-low {
+            background: #fed7d7;
+            color: #742a2a;
+        }
+
+        .source-badge {
+            display: inline-block;
+            padding: 4px 10px;
+            border-radius: 8px;
+            font-size: 0.8em;
+            font-weight: 600;
+            margin-right: 5px;
+            margin-top: 5px;
+        }
+
+        .source-pdf {
+            background: #fbb6ce;
+            color: #702459;
+        }
+
+        .source-excel {
+            background: #9ae6b4;
+            color: #22543d;
+        }
+
+        .source-web {
+            background: #90cdf4;
+            color: #1e4e8c;
+        }
+
+        .search-box {
+            width: 100%;
+            padding: 12px;
+            border: 2px solid #667eea;
+            border-radius: 10px;
+            font-size: 1em;
+            margin-bottom: 20px;
+        }
+
+        .search-box:focus {
+            outline: none;
+            border-color: #764ba2;
         }
     </style>
 </head>
@@ -310,14 +493,13 @@
                 </div>
             </div>
 
-            <!-- URL Input Section - MULTI URL VERSION -->
+            <!-- URL Input Section -->
             <div class="upload-section">
                 <label style="display: block; margin-bottom: 10px; font-weight: 600; color: #667eea;">
                     🌐 Firma Web Sitesi URL'leri
                 </label>
                 
                 <div id="urlContainer">
-                    <!-- İlk URL input (varsayılan) -->
                     <div class="url-group">
                         <input type="url" name="urls" class="url-input" placeholder="https://www.firma.com" required style="flex: 1; margin-top: 0;">
                         <button type="button" class="remove-url-btn" onclick="removeUrlField(this)" style="display: none;">
@@ -367,9 +549,40 @@
                     </div>
                 </div>
 
-                <button class="download-btn" id="downloadBtn" onclick="downloadResults()">
+                <button class="view-btn" onclick="viewResults()">
+                    👁️ Sonuçları Görüntüle
+                </button>
+
+                <button class="download-btn" onclick="downloadResults()">
                     📥 Excel Dosyasını İndir
                 </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Results Modal -->
+    <div id="resultsModal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2>📊 Sonuçlar</h2>
+                <span class="close" onclick="closeModal()">&times;</span>
+            </div>
+            <div class="modal-body">
+                <input type="text" class="search-box" id="searchBox" placeholder="🔍 Soru, cevap veya kaynak ara..." onkeyup="filterTable()">
+                <table class="results-table" id="resultsTable">
+                    <thead>
+                        <tr>
+                            <th style="width: 5%">#</th>
+                            <th style="width: 30%">Soru</th>
+                            <th style="width: 35%">Cevap</th>
+                            <th style="width: 15%">Kaynak</th>
+                            <th style="width: 10%">Güven</th>
+                            <th style="width: 5%">Durum</th>
+                        </tr>
+                    </thead>
+                    <tbody id="resultsTableBody">
+                    </tbody>
+                </table>
             </div>
         </div>
     </div>
@@ -377,8 +590,8 @@
     <script>
         let resultsData = null;
         let pollInterval = null;
+        let allResultsData = [];
 
-        // URL field ekleme/silme fonksiyonları
         function addUrlField() {
             const container = document.getElementById('urlContainer');
             const urlGroup = document.createElement('div');
@@ -392,8 +605,6 @@
             `;
             
             container.appendChild(urlGroup);
-            
-            // İlk URL'nin de sil butonunu göster
             updateRemoveButtons();
         }
 
@@ -407,7 +618,6 @@
             const urlGroups = document.querySelectorAll('.url-group');
             urlGroups.forEach((group, index) => {
                 const removeBtn = group.querySelector('.remove-url-btn');
-                // En az 1 URL olmalı, bu yüzden sadece 1 kaldıysa sil butonunu gizle
                 if (urlGroups.length > 1) {
                     removeBtn.style.display = 'block';
                 } else {
@@ -427,18 +637,151 @@
             }
         }
 
+        function viewResults() {
+            if (!resultsData || resultsData.length === 0) {
+                showError('Görüntülenecek sonuç bulunamadı!');
+                return;
+            }
+
+            allResultsData = resultsData;
+            populateResultsTable(resultsData);
+            document.getElementById('resultsModal').style.display = 'block';
+        }
+
+        function closeModal() {
+            document.getElementById('resultsModal').style.display = 'none';
+            document.getElementById('searchBox').value = '';
+        }
+
+        function populateResultsTable(data) {
+            const tbody = document.getElementById('resultsTableBody');
+            tbody.innerHTML = '';
+
+            data.forEach((item, index) => {
+                const row = document.createElement('tr');
+                
+                let answer = item.answer || 'Cevap yok';
+                let verification = '';
+                
+                if (answer.includes('DOĞRULAMA:') && answer.includes('SONUÇ:')) {
+                    const parts = answer.split('SONUÇ:');
+                    verification = parts[0].replace('DOĞRULAMA:', '').trim();
+                    answer = parts[1].trim();
+                }
+
+                // Güven değerini düzgün al - confidence 0-1 arası olabilir veya 0-100 arası
+                let confidenceValue = item.confidence || 0;
+                if (confidenceValue <= 1) {
+                    confidenceValue = Math.round(confidenceValue * 100);
+                } else {
+                    confidenceValue = Math.round(confidenceValue);
+                }
+                
+                let confidenceBadge = '';
+                let confidenceClass = 'confidence-low';
+                if (confidenceValue >= 80) {
+                    confidenceClass = 'confidence-high';
+                } else if (confidenceValue >= 50) {
+                    confidenceClass = 'confidence-medium';
+                }
+                confidenceBadge = `<span class="confidence-badge ${confidenceClass}">${confidenceValue}%</span>`;
+
+                let sourceBadges = '';
+                if (item.sources && Array.isArray(item.sources)) {
+                    item.sources.forEach(source => {
+                        let sourceClass = 'source-web';
+                        if (source.toLowerCase().includes('pdf')) sourceClass = 'source-pdf';
+                        if (source.toLowerCase().includes('excel') || source.toLowerCase().includes('xls')) sourceClass = 'source-excel';
+                        sourceBadges += `<span class="source-badge ${sourceClass}">${source}</span>`;
+                    });
+                } else if (item.source) {
+                    let sourceClass = 'source-web';
+                    if (item.source.toLowerCase().includes('pdf')) sourceClass = 'source-pdf';
+                    if (item.source.toLowerCase().includes('excel') || item.source.toLowerCase().includes('xls')) sourceClass = 'source-excel';
+                    sourceBadges = `<span class="source-badge ${sourceClass}">${item.source}</span>`;
+                }
+
+                // Durum kontrolü - answered true/false veya "Yes"/"No" string olabilir
+                let isAnswered = false;
+                if (typeof item.answered === 'boolean') {
+                    isAnswered = item.answered;
+                } else if (typeof item.answered === 'string') {
+                    isAnswered = item.answered.toLowerCase() === 'yes' || item.answered.toLowerCase() === 'true';
+                } else {
+                    // Eğer answered field yoksa, answer'ın içeriğine bak
+                    isAnswered = answer && answer.length > 10 && answer !== 'Cevap yok';
+                }
+                const statusIcon = isAnswered ? '✅' : '❌';
+
+                // Soru ID'sini al (question_id veya id)
+                const questionId = item.question_id || item.id || `Q${index + 1}`;
+                
+                // Yıldızları temizle (bold formatını kaldır)
+                let cleanAnswer = answer.replace(/\*\*/g, '');
+                let cleanVerification = verification.replace(/\*\*/g, '');
+
+                row.innerHTML = `
+                    <td><strong>${index + 1}</strong></td>
+                    <td><strong>${questionId}</strong></td>
+                    <td>
+                        <div class="answer-text">${cleanAnswer}</div>
+                        ${cleanVerification ? `<div class="verification-text"><strong>Doğrulama:</strong><br>${cleanVerification}</div>` : ''}
+                    </td>
+                    <td>${sourceBadges || '-'}</td>
+                    <td>${confidenceBadge}</td>
+                    <td style="text-align: center; font-size: 1.5em;">${statusIcon}</td>
+                `;
+
+                tbody.appendChild(row);
+            });
+        }
+
+        function filterTable() {
+            const searchTerm = document.getElementById('searchBox').value.toLowerCase();
+            
+            if (searchTerm === '') {
+                populateResultsTable(allResultsData);
+                return;
+            }
+
+            const filtered = allResultsData.filter(item => {
+                const question = (item.question || '').toLowerCase();
+                const answer = (item.answer || '').toLowerCase();
+                const source = (item.source || '').toLowerCase();
+                const sources = (item.sources || []).join(' ').toLowerCase();
+                
+                return question.includes(searchTerm) || 
+                       answer.includes(searchTerm) || 
+                       source.includes(searchTerm) ||
+                       sources.includes(searchTerm);
+            });
+
+            populateResultsTable(filtered);
+        }
+
+        window.onclick = function(event) {
+            const modal = document.getElementById('resultsModal');
+            if (event.target === modal) {
+                closeModal();
+            }
+        }
+
+        document.addEventListener('keydown', function(event) {
+            if (event.key === 'Escape') {
+                closeModal();
+            }
+        });
+
         async function startProcessing() {
             const pdf = document.getElementById('pdf').files[0];
             const excel = document.getElementById('excel').files[0];
             const form = document.getElementById('form').files[0];
             
-            // Tüm URL inputlarını topla
             const urlInputs = document.querySelectorAll('input[name="urls"]');
             const urls = Array.from(urlInputs)
                 .map(input => input.value.trim())
-                .filter(url => url.length > 0); // Boş olanları filtrele
+                .filter(url => url.length > 0);
             
-            // Validasyon
             if (!pdf || !excel || !form) {
                 showError('Lütfen tüm dosyaları yükleyin!');
                 return;
@@ -449,14 +792,12 @@
                 return;
             }
             
-            // URL formatı kontrolü
             const invalidUrls = urls.filter(url => !url.startsWith('http://') && !url.startsWith('https://'));
             if (invalidUrls.length > 0) {
                 showError('Tüm URL\'ler "http://" veya "https://" ile başlamalı!');
                 return;
             }
             
-            // UI hazırlık
             document.getElementById('errorContainer').innerHTML = '';
             document.getElementById('progressContainer').style.display = 'block';
             document.getElementById('results').style.display = 'none';
@@ -468,13 +809,11 @@
             formData.append('excel', excel);
             formData.append('form', form);
             
-            // Her URL'yi ayrı ayrı ekle
             urls.forEach(url => {
                 formData.append('urls', url);
             });
             
             try {
-                // Upload başlat
                 const response = await fetch('/upload', {
                     method: 'POST',
                     body: formData
@@ -483,7 +822,6 @@
                 const data = await response.json();
                 
                 if (data.status === 'started') {
-                    // Polling başlat
                     startPolling();
                 } else {
                     throw new Error(data.message || 'İşlem başlatılamadı');
@@ -499,16 +837,13 @@
         }
 
         function startPolling() {
-            // Her 1 saniyede bir progress kontrol et
             pollInterval = setInterval(async () => {
                 try {
                     const response = await fetch('/progress');
                     const data = await response.json();
                     
-                    // Progress güncelle
                     updateProgress(data.progress, data.message);
                     
-                    // Tamamlandı mı?
                     if (data.status === 'completed') {
                         clearInterval(pollInterval);
                         handleCompletion(data.result);
@@ -520,7 +855,7 @@
                 } catch (error) {
                     console.error('Polling hatası:', error);
                 }
-            }, 1000);  // Her 1 saniye
+            }, 1000);
         }
 
         function handleCompletion(result) {
@@ -528,13 +863,11 @@
             
             resultsData = result.results;
             
-            // İstatistikleri güncelle
             document.getElementById('successCount').textContent = result.success_count;
             document.getElementById('totalQuestions').textContent = result.total_questions;
             document.getElementById('successRate').textContent = result.success_rate.toFixed(1) + '%';
             document.getElementById('avgConfidence').textContent = result.avg_confidence.toFixed(0) + '%';
             
-            // Sonuçları göster
             setTimeout(() => {
                 document.getElementById('results').style.display = 'block';
                 document.getElementById('results').scrollIntoView({ behavior: 'smooth' });
@@ -576,8 +909,9 @@
                 return;
             }
             
-            document.getElementById('downloadBtn').disabled = true;
-            document.getElementById('downloadBtn').innerHTML = '<span class="spinner"></span> İndiriliyor...';
+            const downloadBtn = document.querySelector('.download-btn');
+            downloadBtn.disabled = true;
+            downloadBtn.innerHTML = '<span class="spinner"></span> İndiriliyor...';
             
             try {
                 const response = await fetch('/download', {
@@ -606,12 +940,11 @@
                 console.error('İndirme hatası:', error);
                 showError('İndirme hatası: ' + error.message);
             } finally {
-                document.getElementById('downloadBtn').disabled = false;
-                document.getElementById('downloadBtn').innerHTML = '📥 Excel Dosyasını İndir';
+                downloadBtn.disabled = false;
+                downloadBtn.innerHTML = '📥 Excel Dosyasını İndir';
             }
         }
 
-        // Drag & Drop desteği
         ['pdf', 'excel', 'form'].forEach(type => {
             const area = document.getElementById(type + 'Area');
             const input = document.getElementById(type);
